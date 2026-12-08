@@ -71,7 +71,7 @@ def write_draft(analysis: dict, request: str, feedback: list[str]) -> str:
         "analysis": json.dumps(analysis, ensure_ascii=False, indent=2),
         "feedback": "\n".join(f"- {f}" for f in feedback) or "없음",
     })
-    return result.content
+    return result.text  # Gemini 는 content 가 블록 목록일 수 있어 텍스트만 추출
 
 
 def analyze(state: ReportState) -> dict:
