@@ -6,3 +6,6 @@ venv/
 data/raw/
 outputs/
 .claude/settings.local.json
+
+# 로컬 데모 (가상 데이터 · Streamlit 웹 챗봇) — 저장소에 올리지 않음
+local_demo/

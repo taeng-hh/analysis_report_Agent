@@ -2,13 +2,37 @@
 
 원칙: 숫자 계산은 코드(compute_metrics), 해석·문장화는 LLM(write_draft).
 검증 단계에서 'revise'로 돌아오면 verification.feedback 을 반영해 재작성합니다.
+
+기준 문서: knowledge/baseline.md 의 작성 기준 섹션(DRAFT_SECTIONS)을 프롬프트에 항상 넣어,
+검증 단계와 같은 기준으로 첫 초안부터 작성합니다 (형식 문제로 인한 revise 반복 감소).
 """
 import json
+from functools import lru_cache
 
 from langchain_core.prompts import ChatPromptTemplate
 
 from src.config import get_llm
+from src.rag import build_context, get_section
 from src.state import ReportState
+
+# 초안 작성에 매번 필요한 고정 규칙 → 검색 대신 섹션 ID 로 직접 조회 (형식 우선 순서)
+# 지표 정의(BL-03/04)·임계값(BL-05)은 compute_metrics 가 계산에 반영하므로 제외
+DRAFT_SECTIONS = [
+    "BL-11",  # 리포트 형식 기준
+    "BL-09",  # 운영 제안 작성 기준
+    "BL-10",  # 저작권·라이선스 주의 기준
+    "BL-12",  # 금지 사항
+    "BL-06",  # 내부 데이터 해석 가이드
+    "BL-07",  # 외부 데이터 해석 가이드
+    "BL-08",  # 교차분석 기준
+]
+
+
+@lru_cache(maxsize=1)
+def load_guidelines() -> str:
+    """baseline.md 에서 DRAFT_SECTIONS 를 읽어 프롬프트용 문자열로 반환 (프로세스당 1회)."""
+    chunks = [c for c in (get_section(s) for s in DRAFT_SECTIONS) if c]
+    return build_context(chunks, with_references=False)
 
 
 def compute_metrics(state: ReportState) -> dict:
@@ -29,8 +53,10 @@ DRAFT_PROMPT = ChatPromptTemplate.from_messages([
      "주어진 분석 결과만 근거로 운영자를 위한 마크다운 리포트를 작성하세요. "
      "숫자는 입력값을 그대로 사용하고, 외부 트렌드는 출처를 표기하세요. "
      "데이터에 없는 내용은 추측하지 마세요.\n\n"
-     "구성: 1) 요약 2) 매출/결제 분석 3) 아이템(옷) 이용 분석 "
-     "4) 외부 트렌드·인기 캐릭터 5) 운영 제안 6) 주의사항(저작권/라이선스 등)"),
+     "아래 [작성 기준]을 모두 지키세요. 특히 리포트 구성·표기는 [BL-11], "
+     "운영 제안은 [BL-09] 4요소(근거·액션·기대 효과·우선순위)를 따르고, "
+     "판단 근거에는 섹션 ID를 다세요.\n\n"
+     "[작성 기준]\n{guidelines}"),
     ("human",
      "요청: {request}\n\n분석 결과(JSON):\n{analysis}\n\n"
      "이전 검증 피드백(있으면 반영):\n{feedback}"),
@@ -40,6 +66,7 @@ DRAFT_PROMPT = ChatPromptTemplate.from_messages([
 def write_draft(analysis: dict, request: str, feedback: list[str]) -> str:
     chain = DRAFT_PROMPT | get_llm()
     result = chain.invoke({
+        "guidelines": load_guidelines(),
         "request": request,
         "analysis": json.dumps(analysis, ensure_ascii=False, indent=2),
         "feedback": "\n".join(f"- {f}" for f in feedback) or "없음",
