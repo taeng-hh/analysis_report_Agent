@@ -4,3 +4,5 @@ langchain-anthropic>=1.0
 pandas>=2.2
 pydantic>=2.7
 python-dotenv>=1.0
+sqlalchemy>=2.0
+psycopg[binary]>=3.2

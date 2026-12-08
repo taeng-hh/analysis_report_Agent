@@ -11,6 +11,10 @@
 | 3. 검증+최종본 | `src/agents/verifier.py` | 초안 검증 → 통과/수정/데이터 보강 분기, 최종본 출력 |
 | 공통 | `src/state.py` | 단계 간 공유 상태 (팀 인터페이스) |
 | 공통 | `src/graph.py` | LangGraph 워크플로우 |
+| 공통 | `src/rag.py` | `knowledge/*.md` 기준 문서 RAG 조회 (`##` 섹션 단위 청킹 + 키워드 검색) |
+| 공통 | `src/db.py` | PostgreSQL 연결 (조회/저장) |
+| 지식 | `knowledge/baseline.md` | 분석 기준 (지표 정의·임계값·리포트 형식, BL-xx) |
+| 지식 | `knowledge/verification_checklist.md` | 검증 기준 (5개 검증 영역·판정 경로, VC-xx) |
 
 ## 실행
 

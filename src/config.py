@@ -8,6 +8,7 @@ load_dotenv()
 
 LLM_MODEL = os.getenv("LLM_MODEL", "claude-sonnet-5-5")
 MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "3"))
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 
 
 def get_llm(**kwargs) -> ChatAnthropic:
