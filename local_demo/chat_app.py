@@ -1,0 +1,247 @@
+"""포켓트윈 운영 리포트 챗봇 — Streamlit 웹 채팅 (로컬 데모).
+
+실행 (프로젝트 루트, Git Bash):
+    .venv/Scripts/python.exe -m pip install -r local_demo/requirements.txt   # 최초 1회
+    .venv/Scripts/python.exe -m streamlit run local_demo/chat_app.py
+    → 브라우저에서 http://localhost:8501
+
+할 수 있는 것 (메시지마다 LLM 이 의도를 분류):
+- report   : "지난주 운영 리포트 만들어줘" → 기간 확인 후 run_demo.run_report() 실행 (수 분 소요)
+- followup : "매출이 왜 올랐어?" → 생성된 리포트·분석 결과(JSON)만 근거로 답변
+             (리포트가 아직 없으면 LLM 없이 계산한 분석 결과로 답변)
+- chat     : 인사·일상 대화·일반 질문 → 자유롭게 답변 (서비스 수치는 지어내지 않음)
+"""
+import json
+import re
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Literal
+
+import streamlit as st
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from pydantic import BaseModel, Field
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_demo  # noqa: E402  (프로젝트 루트로 이동, .env 로드, sys.path 설정)
+from pipeline.collectors import COMPARE, PERIOD  # noqa: E402
+
+HISTORY_TURNS = 8  # LLM 에 넘길 최근 대화 수
+
+WELCOME = (
+    "안녕하세요! 포켓트윈 운영 리포트 챗봇입니다.\n\n"
+    f"- **리포트 생성**: \"지난주 운영 리포트 만들어줘\" (데이터 기간 {PERIOD[0]} ~ {PERIOD[1]})\n"
+    "- **리포트 질문**: \"매출이 왜 올랐어?\", \"운영 제안 1번 자세히 알려줘\"\n"
+    "- **그 밖의 대화**: 궁금한 건 편하게 물어보세요."
+)
+
+
+# ── LLM ─────────────────────────────────────────────────────────────────────
+@st.cache_resource
+def get_llm():
+    return run_demo.get_demo_llm()
+
+
+class Intent(BaseModel):
+    intent: Literal["report", "followup", "chat"] = Field(
+        description="report=리포트 새로 생성 요청, followup=리포트·서비스 데이터에 대한 질문, chat=인사·일상·일반 질문")
+    period_start: str | None = Field(None, description="사용자가 기간을 말한 report 요청일 때만, YYYY-MM-DD")
+    period_end: str | None = Field(None, description="사용자가 기간을 말한 report 요청일 때만, YYYY-MM-DD")
+
+
+ROUTER_PROMPT = """당신은 포켓트윈(캐릭터 꾸미기 앱) 운영 리포트 챗봇의 요청 분류기입니다.
+오늘 날짜: {today}
+리포트를 만들 수 있는 기간: {p0} ~ {p1} (비교 기간 {c0} ~ {c1})
+이 대화에서 이미 생성된 리포트: {has_report}
+
+[마지막 사용자 메시지]를 분류하세요.
+- report: 운영·주간 리포트를 새로 만들어 달라는 요청 (직전에 챗봇이 리포트 생성을 제안했고 사용자가 동의한 경우 포함)
+- followup: 리포트 내용이나 서비스 데이터(매출, 결제, 아이템, 사용자, 트렌드, 캐릭터, 운영 제안 등)에 대한 질문
+- chat: 인사, 일상 대화, 챗봇 사용법, 그 밖의 일반 질문
+report 이고 사용자가 기간을 말했으면('지난주', '12월 1주차' 등) 오늘 날짜를 기준으로 월요일~일요일 기간을 계산해
+period_start / period_end 를 채우세요. 'N월 M주차'는 그 달 1일이 들어 있는 주를 1주차로 봅니다.
+기간을 말하지 않았으면 비워 두세요.
+
+[최근 대화]
+{history}
+
+[마지막 사용자 메시지]
+{message}"""
+
+FOLLOWUP_SYSTEM = """당신은 포켓트윈(캐릭터 꾸미기 앱) 서비스 운영팀을 돕는 리포트 챗봇입니다. 한국어로 답하세요.
+- 아래 [리포트]와 [분석 결과]에 있는 내용만 근거로 답하고, 숫자는 바꾸지 말고 그대로 인용하세요.
+- 거기에 없는 내용은 "현재 데이터로는 확인할 수 없다"고 말하고, 어떤 데이터가 있으면 답할 수 있는지 알려주세요.
+- 원인은 단정하지 말고 "~와 관련 있을 가능성"처럼 쓰세요.
+- 개인 식별 정보(사용자 ID 등)는 다루지 않습니다.
+- 운영자가 바로 읽을 수 있게 핵심부터 짧게 답하세요.
+
+[리포트]
+{report}
+
+[분석 결과(JSON, 데이터 기간 {p0} ~ {p1}, 비교 기간 {c0} ~ {c1})]
+{analysis}"""
+
+CHAT_SYSTEM = """당신은 포켓트윈(캐릭터 꾸미기 앱) 서비스 운영팀을 돕는 친절한 챗봇입니다. 한국어로 자연스럽게 답하세요.
+- 인사, 일상 대화, 일반 지식 질문에는 평소처럼 답하세요.
+- 이 챗봇으로 할 수 있는 일: 주간 운영 리포트 생성(데이터 기간 {p0} ~ {p1}), 리포트·서비스 데이터에 대한 질문.
+- 포켓트윈의 실제 수치나 내부 데이터는 지어내지 마세요. 필요하면 리포트를 만들거나 데이터 질문을 해 달라고 안내하세요.
+오늘 날짜: {today}"""
+
+
+def _period_vars() -> dict:
+    return {"p0": PERIOD[0], "p1": PERIOD[1], "c0": COMPARE[0], "c1": COMPARE[1]}
+
+
+def _history_for_llm(messages: list[dict]) -> list[dict]:
+    """마지막(현재) 사용자 메시지를 뺀 최근 대화. 리포트 본문은 길어서 짧은 표시로 대체."""
+    out = []
+    for m in messages[:-1][-HISTORY_TURNS:]:
+        text = "(리포트를 생성해 보여줌 — 내용은 [리포트] 참고)" if m.get("kind") == "report" else m["content"]
+        out.append({"role": m["role"], "content": text})
+    return out
+
+
+def classify(messages: list[dict], has_report: bool) -> Intent:
+    history = "\n".join(f"{'사용자' if m['role'] == 'user' else '챗봇'}: {m['content'][:300]}"
+                        for m in _history_for_llm(messages)) or "(없음)"
+    prompt = ROUTER_PROMPT.format(today=date.today(), has_report="있음" if has_report else "없음",
+                                  history=history, message=messages[-1]["content"], **_period_vars())
+    return get_llm().with_structured_output(Intent).invoke(prompt)
+
+
+def stream_answer(system: str, messages: list[dict]):
+    lc_messages = [SystemMessage(system)]
+    for m in _history_for_llm(messages):
+        if m["role"] == "assistant" and len(lc_messages) == 1:
+            continue  # Gemini 는 대화가 사용자 메시지로 시작해야 함 (첫 인사말 제외)
+        lc_messages.append(HumanMessage(m["content"]) if m["role"] == "user" else AIMessage(m["content"]))
+    lc_messages.append(HumanMessage(messages[-1]["content"]))
+    for chunk in get_llm().stream(lc_messages):
+        yield run_demo.as_text(chunk.content)
+
+
+# ── 데이터 ──────────────────────────────────────────────────────────────────
+@st.cache_data(show_spinner=False)
+def base_analysis() -> dict:
+    """리포트 없이 질문했을 때 쓸 분석 결과 (CSV 수집 + 지표 계산, LLM 호출 없음)."""
+    state: dict = {"request": ""}
+    state.update(run_demo.collect_internal(state))
+    state.update(run_demo.collect_external(state))
+    return run_demo.compute_metrics(state)
+
+
+def _parse_date(value: str | None) -> date | None:
+    try:
+        return date.fromisoformat(value) if value else None
+    except ValueError:
+        return None
+
+
+def period_problem(intent: Intent) -> str | None:
+    """요청 기간이 데이터 기간과 4일 이상 겹치지 않으면 안내 문구 반환."""
+    start, end = _parse_date(intent.period_start), _parse_date(intent.period_end)
+    if not start and not end:
+        return None
+    start, end = start or end, end or start
+    overlap = (min(end, PERIOD[1]) - max(start, PERIOD[0])).days + 1
+    if overlap >= 4:
+        return None
+    return (f"요청하신 기간(**{start} ~ {end}**)은 데이터가 없어 리포트를 만들 수 없어요.\n\n"
+            f"현재 데모 데이터로는 **{PERIOD[0]} ~ {PERIOD[1]}** (비교: {COMPARE[0]} ~ {COMPARE[1]}) "
+            "리포트만 만들 수 있습니다. 이 기간으로 만들어 드릴까요?")
+
+
+def strip_status(report: str) -> str:
+    """첫 줄의 <!-- 검증 상태 --> 주석 제거 (화면 표시용)."""
+    return re.sub(r"^\s*<!--.*?-->\s*", "", report, count=1, flags=re.S)
+
+
+# ── 처리 ────────────────────────────────────────────────────────────────────
+def handle_report(intent: Intent) -> dict:
+    problem = period_problem(intent)
+    if problem:
+        st.markdown(problem)
+        return {"role": "assistant", "content": problem}
+
+    user_text = st.session_state.messages[-1]["content"]
+    request = f"{PERIOD[0]} ~ {PERIOD[1]} 주간 운영 리포트 (사용자 요청: {user_text})"
+    with st.status("리포트 생성 중… 초안·검증을 반복해 수 분 걸릴 수 있어요", expanded=True) as box:
+        result = run_demo.run_report(request, on_progress=st.write)
+        box.update(label=f"리포트 생성 끝 — {result['status']}",
+                   state="complete" if result["completed"] else "error", expanded=False)
+
+    body = strip_status(result["report"])
+    st.caption(f"검증 상태: {result['status']}")
+    st.markdown(body)
+    st.session_state.report = {"text": body, "raw": result["report"], "status": result["status"],
+                               "analysis": result["analysis"]}
+    return {"role": "assistant", "content": body, "kind": "report", "status": result["status"]}
+
+
+def handle_followup() -> dict:
+    report = st.session_state.report
+    analysis = report["analysis"] if report else base_analysis()
+    system = FOLLOWUP_SYSTEM.format(
+        report=report["text"] if report else "(아직 생성된 리포트 없음 — [분석 결과]만 근거로 답변)",
+        analysis=json.dumps(analysis, ensure_ascii=False, separators=(",", ":"), default=str),
+        **_period_vars())
+    text = st.write_stream(stream_answer(system, st.session_state.messages))
+    return {"role": "assistant", "content": text}
+
+
+def handle_chat() -> dict:
+    system = CHAT_SYSTEM.format(today=date.today(), **_period_vars())
+    text = st.write_stream(stream_answer(system, st.session_state.messages))
+    return {"role": "assistant", "content": text}
+
+
+def render(message: dict) -> None:
+    with st.chat_message(message["role"]):
+        if message.get("kind") == "report":
+            st.caption(f"검증 상태: {message['status']}")
+        st.markdown(message["content"])
+
+
+# ── 화면 ────────────────────────────────────────────────────────────────────
+st.set_page_config(page_title="포켓트윈 리포트 챗봇", page_icon="📊")
+st.title("포켓트윈 운영 리포트 챗봇")
+st.caption(f"로컬 데모(가상 데이터) · 데이터 기간 {PERIOD[0]} ~ {PERIOD[1]} · 모델 {run_demo.DEMO_MODEL}")
+
+if "messages" not in st.session_state:
+    st.session_state.messages = [{"role": "assistant", "content": WELCOME}]
+    st.session_state.report = None
+
+with st.sidebar:
+    st.subheader("리포트")
+    if st.session_state.report:
+        st.write(f"검증 상태: {st.session_state.report['status']}")
+        st.download_button("report.md 다운로드", data=st.session_state.report["raw"],
+                           file_name="report.md", mime="text/markdown")
+        st.caption("중간 산출물: local_demo/outputs/")
+    else:
+        st.write("아직 생성된 리포트가 없습니다.")
+    if st.button("대화 초기화"):
+        st.session_state.clear()
+        st.rerun()
+
+for m in st.session_state.messages:
+    render(m)
+
+if prompt := st.chat_input("메시지를 입력하세요"):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    render(st.session_state.messages[-1])
+    with st.chat_message("assistant"):
+        try:
+            intent = classify(st.session_state.messages, st.session_state.report is not None)
+            if intent.intent == "report":
+                reply = handle_report(intent)
+            elif intent.intent == "followup":
+                reply = handle_followup()
+            else:
+                reply = handle_chat()
+        except Exception as e:  # noqa: BLE001 — 화면에 오류를 보여주고 대화는 계속
+            reply = {"role": "assistant", "content": f"처리 중 오류가 발생했어요: `{type(e).__name__}: {e}`"}
+            st.error(reply["content"])
+    st.session_state.messages.append(reply)
+    if reply.get("kind") == "report":
+        st.rerun()  # 사이드바 다운로드 버튼 갱신

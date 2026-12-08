@@ -6,7 +6,7 @@
 
 | 단계 | 파일 | 역할 |
 |---|---|---|
-| 1. 수집 | `src/agents/collector.py` | 내부(결제·착용 아이템) / 외부(트렌드·인기 캐릭터) 데이터 병렬 수집 |
+| 1. 수집 | `local_demo/pipeline/collectors.py` | (demo_test) 로컬 CSV 에서 내부 집계·외부 트렌드 수집 — 데이터 수집 Agent 제외 |
 | 2. 분석+초안 | `src/agents/analyzer.py` | 지표 계산(코드) + 리포트 초안 작성(LLM) |
 | 3. 검증+최종본 | `src/agents/verifier.py` | 초안 검증 → 통과/수정/데이터 보강 분기, 최종본 출력 |
 | 공통 | `src/state.py` | 단계 간 공유 상태 (팀 인터페이스) |
