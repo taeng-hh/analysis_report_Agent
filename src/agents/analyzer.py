@@ -6,12 +6,12 @@
 기준 문서: knowledge/baseline.md 의 작성 기준 섹션(DRAFT_SECTIONS)을 프롬프트에 항상 넣어,
 검증 단계와 같은 기준으로 첫 초안부터 작성합니다 (형식 문제로 인한 revise 반복 감소).
 """
-import json
 from functools import lru_cache
 
 from langchain_core.prompts import ChatPromptTemplate
 
 from src.config import get_llm
+from src.prompt_format import to_prompt_json
 from src.rag import build_context, get_section
 from src.state import ReportState
 
@@ -58,7 +58,7 @@ DRAFT_PROMPT = ChatPromptTemplate.from_messages([
      "판단 근거에는 섹션 ID를 다세요.\n\n"
      "[작성 기준]\n{guidelines}"),
     ("human",
-     "요청: {request}\n\n분석 결과(JSON):\n{analysis}\n\n"
+     "요청: {request}\n\n분석 결과(JSON, 표는 columns/rows 형식):\n{analysis}\n\n"
      "이전 검증 피드백(있으면 반영):\n{feedback}"),
 ])
 
@@ -68,14 +68,25 @@ def write_draft(analysis: dict, request: str, feedback: list[str]) -> str:
     result = chain.invoke({
         "guidelines": load_guidelines(),
         "request": request,
-        "analysis": json.dumps(analysis, ensure_ascii=False, indent=2),
+        "analysis": to_prompt_json(analysis),  # 공백 제거 + 표 압축 (토큰 절감)
         "feedback": "\n".join(f"- {f}" for f in feedback) or "없음",
     })
     return result.text  # Gemini 는 content 가 블록 목록일 수 있어 텍스트만 추출
 
 
+def feedback_for_draft(state: ReportState) -> list[str]:
+    """검증 피드백 + 추가 수집(need_data) 결과 안내.
+    수집 완료 → 추가 데이터를 반영하라고, 수집 불가 → 데이터 부족 한계를 명시하라고 알린다."""
+    notes = []
+    for r in state.get("request_log", []):
+        if r.get("status") == "수집 완료":
+            notes.append(f"[추가 데이터] {r['item']} — 분석 결과 supplementary_data 에 추가됨({r.get('detail', '')}) — 해당 부분에 반영")
+        else:
+            notes.append(f"[데이터 한계] {r['item']} — 수집 불가 — 이 데이터가 필요한 결론은 '데이터 부족으로 판단 불가'라고 명시")
+    return state.get("verification", {}).get("feedback", []) + notes
+
+
 def analyze(state: ReportState) -> dict:
     analysis = compute_metrics(state)
-    feedback = state.get("verification", {}).get("feedback", [])
-    draft = write_draft(analysis, state.get("request", ""), feedback)
+    draft = write_draft(analysis, state.get("request", ""), feedback_for_draft(state))
     return {"analysis": analysis, "draft": draft}

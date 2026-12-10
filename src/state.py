@@ -3,7 +3,8 @@
 각 단계 담당자는 이 파일의 필드를 '계약(인터페이스)'으로 삼습니다.
 필드를 추가/변경할 때는 팀 전체와 공유해 주세요.
 """
-from typing import Literal, TypedDict
+import operator
+from typing import Annotated, Literal, TypedDict
 
 
 class InternalData(TypedDict, total=False):
@@ -19,10 +20,19 @@ class ExternalData(TypedDict, total=False):
     popular_characters: list[dict]   # [{"name", "reason", "source"}]
 
 
-class VerificationResult(TypedDict):
+class DataRequest(TypedDict, total=False):
+    """검증 → 수집: need_data 일 때 추가로 모을 데이터 1건."""
+    source: Literal["internal", "external"]   # internal=서비스 내부 지표, external=외부 트렌드·시장 자료
+    item: str                                 # 어떤 데이터 (예: "일별 매출·활성 사용자 추이")
+    period: str                               # 기간 (예: "2026-11-30 ~ 2026-12-06")
+    reason: str                               # 왜 필요한지
+
+
+class VerificationResult(TypedDict, total=False):
     passed: bool
     route: Literal["pass", "revise", "need_data"]
     feedback: list[str]
+    missing_data: list[DataRequest]           # route=need_data 일 때 필요한 데이터
 
 
 class ReportState(TypedDict, total=False):
@@ -39,5 +49,9 @@ class ReportState(TypedDict, total=False):
 
     # 3단계: 검증 + 최종본
     verification: VerificationResult
+    data_requests: list[DataRequest]  # need_data → 이번에 다시 수집할 데이터 (수집 노드가 읽음)
+    # 수집 노드가 남기는 추가 수집 결과(수집 완료/수집 불가) 누적 기록.
+    # 내부·외부 수집이 병렬로 쓰므로 리스트를 이어 붙이는 reducer 사용. 검증은 이를 보고 같은 요청 반복을 막는다.
+    request_log: Annotated[list[dict], operator.add]
     revision_count: int
     final_report: str
