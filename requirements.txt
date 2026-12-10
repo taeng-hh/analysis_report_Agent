@@ -1,7 +1,6 @@
 langgraph>=1.0
 langchain>=1.0
 langchain-google-genai>=4.0   # Gemini (기본 LLM)
-langchain-anthropic>=1.0      # Claude (LLM_MODEL=claude-* 일 때)
 pandas>=2.2
 pydantic>=2.7
 python-dotenv>=1.0

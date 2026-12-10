@@ -122,14 +122,155 @@ def collect_internal(state) -> dict:
         style[key] = {t: int(c) for t, c in cnt.items() if t not in ("기본",)}
     total_wear = {k: int(_in(logs["worn_at"], p).sum()) for k, p in (("this", PERIOD), ("compare", COMPARE))}
 
-    return {"internal_data": {
+    internal = {
         "period": f"{PERIOD[0]} ~ {PERIOD[1]}",
         "compare_period": f"{COMPARE[0]} ~ {COMPARE[1]}",
         "payment_summary": payment_summary,
         "outfit_usage": {"items": item_rows, "total_wear_count": total_wear, "style_tag_wear_count": style},
         "user_segments": user_segments,
         "events": events.to_dict("records"),
-    }}
+    }
+
+    # need_data 로 들어온 내부 데이터 추가 요청 처리 (이전 회차에 모은 추가 데이터는 유지)
+    requests = [r for r in state.get("data_requests", []) if r.get("source") == "internal"]
+    ctx = {"pay": pay, "sessions": sessions, "users": users, "logs": logs, "events": events, "items": items}
+    supplementary, log = fulfill_internal_requests(requests, ctx)
+    internal["supplementary"] = state.get("internal_data", {}).get("supplementary", []) + supplementary
+    return {"internal_data": internal, "request_log": log}
+
+
+# ── need_data: 추가 데이터 수집 ──────────────────────────────────────────────
+# 검증이 요청한 데이터(item·reason 문장)를 키워드로 아래 카탈로그에 맞춰 추가 집계한다.
+# 모두 개인정보 없는 집계 통계이며, 맞는 항목이 없으면 '수집 불가'로 기록해 검증이 같은 요청을 반복하지 않게 한다.
+# 실제 수집 Agent 를 붙일 때는 같은 입력(data_requests)·출력(supplementary, request_log) 형식을 지키면 된다.
+
+def _days(start: date, end: date) -> list[str]:
+    return [date.fromordinal(d).isoformat() for d in range(start.toordinal(), end.toordinal() + 1)]
+
+
+def _daily_trend(ctx) -> dict:
+    pay, sessions = ctx["pay"], ctx["sessions"]
+    rows = []
+    for day in _days(COMPARE[0], PERIOD[1]):
+        p = pay[pay["paid_at"].str[:10] == day]
+        done, refund = p[p.status == "완료"], p[p.status == "환불"]
+        rows.append({"날짜": day, "구분": "이번 기간" if day >= PERIOD[0].isoformat() else "비교 기간",
+                     "총매출(원)": int(done["amount"].sum() - refund["amount"].sum()),
+                     "결제 건수(건)": int(len(done)), "결제 사용자 수(명)": _count(done["user_id"].nunique()),
+                     "활성 사용자 수(명)": _count(sessions[sessions["login_at"].str[:10] == day]["user_id"].nunique())})
+    return {"일별 추이": rows}
+
+
+def _event_performance(ctx) -> dict:
+    pay, logs = ctx["pay"], ctx["logs"]
+    rows = []
+    for ev in ctx["events"].to_dict("records"):
+        start = max(date.fromisoformat(ev["start_date"]), COMPARE[0])
+        end = min(date.fromisoformat(ev["end_date"]), PERIOD[1])
+        if start > end:
+            rows.append({"이벤트": ev["event_name"], "비고": "데이터 기간(비교~이번 기간) 밖 — 집계 불가"})
+            continue
+        targets = [t for t in ev["target_items"].split(";") if t]
+        p = pay[_in(pay["paid_at"], (start, end)) & (pay.status == "완료")]
+        hit = p[p["item_id"].isin(targets) | p["product_id"].isin(targets)
+                | ((p.product_type == "package") & (ev["event_type"] == "패키지판매"))]
+        worn = logs[_in(logs["worn_at"], (start, end)) & logs["item_id"].isin(targets)]
+        rows.append({"이벤트": ev["event_name"], "유형": ev["event_type"], "집계 기간": f"{start} ~ {end}",
+                     "대상 아이템": targets, "대상 매출(원)": int(hit["amount"].sum()), "대상 결제 건수(건)": int(len(hit)),
+                     "대상 결제 사용자 수(명)": _count(hit["user_id"].nunique()),
+                     "대상 아이템 착용 사용자 수(명)": _count(worn["user_id"].nunique())})
+    return {"이벤트 기간 성과": rows}
+
+
+def _refund_detail(ctx) -> dict:
+    pay = ctx["pay"]
+    rows = []
+    for key, period in (("이번 기간", PERIOD), ("비교 기간", COMPARE)):
+        r = pay[_in(pay["paid_at"], period) & (pay.status == "환불")]
+        for ptype, g in r.groupby("product_type"):
+            rows.append({"기간": key, "상품 유형": ptype, "환불 건수(건)": int(len(g)), "환불 금액(원)": int(g["amount"].sum())})
+    return {"상품 유형별 환불": rows}
+
+
+def _store_os(ctx) -> dict:
+    pay, sessions, users = ctx["pay"], ctx["sessions"], ctx["users"]
+    store = []
+    for key, period in (("이번 기간", PERIOD), ("비교 기간", COMPARE)):
+        done = pay[_in(pay["paid_at"], period) & (pay.status == "완료")]
+        for s, g in done.groupby("store"):
+            store.append({"기간": key, "스토어": s, "매출(원)": int(g["amount"].sum()), "결제 건수(건)": int(len(g))})
+    active = set(sessions[_in(sessions["login_at"], PERIOD)]["user_id"])
+    os_rows = [{"OS": os_name or "미상", "이번 기간 활성 사용자 수(명)": _count(len(set(g["user_id"]) & active))}
+               for os_name, g in users.groupby("os")]
+    return {"스토어별 매출": store, "OS별 활성 사용자": os_rows}
+
+
+def _session_engagement(ctx) -> dict:
+    s = ctx["sessions"]
+    rows = []
+    for key, period in (("이번 기간", PERIOD), ("비교 기간", COMPARE)):
+        p = s[_in(s["login_at"], period)]
+        dur = p["duration_min"].astype(int)
+        users = p["user_id"].nunique()
+        rows.append({"기간": key, "접속 횟수(회)": int(len(p)), "활성 사용자 수(명)": _count(users),
+                     "평균 접속 시간(분)": round(float(dur.mean()), 1) if len(p) else 0,
+                     "중앙값 접속 시간(분)": round(float(dur.median()), 1) if len(p) else 0,
+                     "1인당 평균 접속 횟수(회)": round(len(p) / users, 2) if users else 0})
+    return {"접속·이용 시간": rows}
+
+
+def _demographics(ctx) -> dict:
+    pay, users = ctx["pay"], ctx["users"]
+    done = pay[_in(pay["paid_at"], PERIOD) & (pay.status == "완료")]
+    rev = done.groupby("user_id")["amount"].sum()
+    out = {}
+    for col, label in (("age_band", "연령대별"), ("region", "지역별")):
+        rows = []
+        for value, g in users.groupby(col):
+            payers = set(g["user_id"]) & set(rev.index)
+            rows.append({label[:-1]: value or "미상", "가입자 수(명)": _count(len(g)), "결제 사용자 수(명)": _count(len(payers)),
+                         "매출(원)": int(rev[list(payers)].sum()) if len(payers) >= MIN_CELL else "비공개(5명 미만)"})
+        out[f"{label} 결제 (이번 기간)"] = rows
+    return out
+
+
+def _recollect_base(ctx) -> dict:
+    return {"재수집": "기본 집계를 개인정보 제외 통계로 다시 계산함 (사용자 단위 값 미포함)"}
+
+
+# (키워드, 이름, 집계 함수) — 요청 문장에 키워드가 하나라도 있으면 해당 집계를 추가한다
+INTERNAL_CATALOG = [
+    (("일별", "일자", "날짜", "요일", "추이", "일간", "daily"), "일별 매출·결제·활성 사용자 추이", _daily_trend),
+    (("이벤트", "프로모션", "배너", "패키지", "할인", "캠페인"), "이벤트 기간 대상 아이템 매출·착용", _event_performance),
+    (("환불",), "상품 유형별 환불 내역", _refund_detail),
+    (("스토어", "플랫폼", "OS", "iOS", "안드로이드", "채널", "마켓"), "스토어별 매출·OS별 활성 사용자", _store_os),
+    (("세션", "접속 시간", "체류", "이용 시간", "플레이 시간", "접속 횟수", "참여도"), "접속 횟수·이용 시간", _session_engagement),
+    (("연령", "나이", "지역", "인구통계", "데모그래픽"), "연령대·지역별 결제", _demographics),
+    (("개인정보", "재집계", "재수집"), "기본 집계 재계산(개인정보 제외)", _recollect_base),
+]
+
+
+def fulfill_internal_requests(requests: list[dict], ctx: dict) -> tuple[list[dict], list[dict]]:
+    """내부 추가 요청 → (추가 데이터 목록, 수집 이력). 같은 집계는 한 번만 계산한다."""
+    supplementary, log, done = [], [], set()
+    for req in requests:
+        text = f"{req.get('item', '')} {req.get('reason', '')}"
+        matched = [(name, fn) for keys, name, fn in INTERNAL_CATALOG if any(k in text for k in keys)]
+        if not matched:
+            log.append({"source": "internal", "item": req.get("item", ""), "status": "수집 불가",
+                        "detail": "현재 내부 데이터로 만들 수 없는 항목. 가능한 추가 데이터: "
+                                  + ", ".join(name for _, name, _ in INTERNAL_CATALOG)})
+            continue
+        names = []
+        for name, fn in matched:
+            names.append(name)
+            if name not in done:
+                done.add(name)
+                supplementary.append({"요청": req.get("item", ""), "이유": req.get("reason", ""),
+                                      "추가 데이터": name, "데이터": fn(ctx)})
+        log.append({"source": "internal", "item": req.get("item", ""), "status": "수집 완료",
+                    "detail": ", ".join(names)})
+    return supplementary, log
 
 
 def _freshness(published: str) -> str:
@@ -156,4 +297,45 @@ def collect_external(state) -> dict:
             if "match_tags" in r:
                 r["match_tags"] = [t for t in r["match_tags"].split(";") if t]
             out[key].append(r)
-    return {"external_data": out}
+
+    # need_data 로 들어온 외부 데이터 추가 요청 처리 (이전 회차에 모은 추가 데이터는 유지)
+    requests = [r for r in state.get("data_requests", []) if r.get("source") == "external"]
+    supplementary, log = fulfill_external_requests(requests, out)
+    out["supplementary"] = state.get("external_data", {}).get("supplementary", []) + supplementary
+    return {"external_data": out, "request_log": log}
+
+
+# 어떤 요청에나 들어가 관련성 판단에 쓸 수 없는 단어
+GENERIC_WORDS = {"트렌드", "자료", "데이터", "정보", "관련", "외부", "최근", "지표", "순위", "인기", "현황",
+                 "추이", "분석", "확인", "근거", "시장", "통계", "수치", "결과", "필요"}
+EXTERNAL_TEXT_FIELDS = ("keyword", "character_name", "description", "trend_type", "metric_name",
+                        "survey_name", "ip_owner", "note", "match_tags")
+
+
+def fulfill_external_requests(requests: list[dict], external: dict) -> tuple[list[dict], list[dict]]:
+    """외부 추가 요청 → 외부 CSV(출처 있는 행)를 다시 읽어 요청 단어와 맞는 자료를 찾는다.
+    데모에는 웹·API 수집이 없으므로, 맞는 자료가 없으면 '수집 불가'로 기록한다."""
+    import re
+    rows = [("fashion_trends", r) for r in external["fashion_trends"]] + \
+           [("popular_characters", r) for r in external["popular_characters"]]
+    supplementary, log = [], []
+    for req in requests:
+        words = {w for w in re.findall(r"[0-9A-Za-z가-힣]+", req.get("item", ""))
+                 if len(w) >= 2 and w not in GENERIC_WORDS}
+        need = max(1, -(-len(words) // 2))  # 요청 핵심 단어의 절반 이상(올림)이 맞아야 관련 자료로 본다
+        hits = []
+        for kind, r in rows:
+            text = " ".join(str(r.get(f, "")) for f in EXTERNAL_TEXT_FIELDS)
+            if words and sum(w in text for w in words) >= need:
+                hits.append({"구분": kind, "ID": r.get("trend_id") or r.get("char_id"),
+                             "항목": r.get("keyword") or r.get("character_name"),
+                             "지표": f"{r.get('metric_name', '')} {r.get('metric_value', '')}".strip(),
+                             "출처": r["source"], "등급": r["source_grade"], "신선도": r["freshness"]})
+        if hits:
+            supplementary.append({"요청": req.get("item", ""), "이유": req.get("reason", ""), "관련 외부 자료": hits})
+            log.append({"source": "external", "item": req.get("item", ""), "status": "수집 완료",
+                        "detail": f"외부 자료 {len(hits)}건"})
+        else:
+            log.append({"source": "external", "item": req.get("item", ""), "status": "수집 불가",
+                        "detail": "출처 있는 외부 자료 중 해당 내용 없음 — 웹·API 외부 수집 필요"})
+    return supplementary, log

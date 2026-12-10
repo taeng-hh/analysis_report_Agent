@@ -1,9 +1,13 @@
 """LangGraph 워크플로우 정의.
 
          ┌→ collect_internal ─┐
-START ───┤                    ├→ analyze → verify ─┬─ pass ────→ finalize → END
-         └→ collect_external ─┘      ↑             ├─ revise ──→ analyze
-                                     │             └─ need_data → collect_*
+START ───┤                    ├→ analyze → verify ─┬─ pass ──────→ finalize → END
+         └→ collect_external ─┘      ↑             ├─ revise ────→ analyze
+                  ↑                  │             └─ need_data ─→ 필요한 수집 노드만 (내부·외부·둘 다)
+                  └──────────────────┴──────────────────────────────┘
+
+need_data 일 때 검증 결과의 missing_data(source=internal/external)로 다시 돌릴 수집 노드를 고른다.
+source 가 비어 있으면 둘 다 다시 수집한다. 수집이 끝나면 analyze 로 돌아간다.
 """
 from langgraph.graph import END, START, StateGraph
 
@@ -14,11 +18,37 @@ from src.agents.verifier import finalize, verify
 from src.config import MAX_REVISIONS
 from src.state import ReportState
 
+COLLECTORS = {"internal": "collect_internal", "external": "collect_external"}
+ROUTE_MAP = {"pass": "finalize", "revise": "analyze",
+             "collect_internal": "collect_internal", "collect_external": "collect_external"}
 
-def route_after_verify(state: ReportState) -> str:
+
+def route_after_verify(state: ReportState) -> str | list[str]:
     if state.get("revision_count", 0) >= MAX_REVISIONS:
         return "pass"  # 반복 한도 도달 시 현재 초안으로 종료
-    return state["verification"]["route"]
+    route = state["verification"]["route"]
+    if route != "need_data":
+        return route
+    # need_data: 요청된 데이터 종류의 수집 노드만 (여러 개면 병렬 실행)
+    sources = {r.get("source") for r in state.get("data_requests", [])}
+    targets = sorted(COLLECTORS[s] for s in sources if s in COLLECTORS)
+    return targets or list(COLLECTORS.values())
+
+
+def add_report_edges(g: StateGraph) -> None:
+    """수집 → 분석 → 검증 → (분기) 연결. 데모 그래프(local_demo/run_demo.py)도 같은 연결을 쓴다."""
+    # 1단계: 병렬 수집 → 분석.
+    # 두 수집 노드에서 각각 analyze 로 잇는다 (합류 조건 X). 처음엔 둘이 같은 단계에서 돌아 analyze 가 1번만 실행되고,
+    # need_data 로 한쪽만 다시 수집해도 analyze 가 실행된다.
+    g.add_edge(START, "collect_internal")
+    g.add_edge(START, "collect_external")
+    g.add_edge("collect_internal", "analyze")
+    g.add_edge("collect_external", "analyze")
+
+    # 2단계 → 3단계
+    g.add_edge("analyze", "verify")
+    g.add_conditional_edges("verify", route_after_verify, ROUTE_MAP)
+    g.add_edge("finalize", END)
 
 
 def build_graph():
@@ -29,23 +59,6 @@ def build_graph():
     g.add_node("analyze", analyze)
     g.add_node("verify", verify)
     g.add_node("finalize", finalize)
-
-    # 1단계: 병렬 수집 → 둘 다 끝나면 분석
-    g.add_edge(START, "collect_internal")
-    g.add_edge(START, "collect_external")
-    g.add_edge(["collect_internal", "collect_external"], "analyze")
-
-    # 2단계 → 3단계
-    g.add_edge("analyze", "verify")
-    g.add_conditional_edges(
-        "verify",
-        route_after_verify,
-        {
-            "pass": "finalize",
-            "revise": "analyze",
-            "need_data": "collect_internal",  # TODO: 부족한 데이터 종류별 분기
-        },
-    )
-    g.add_edge("finalize", END)
+    add_report_edges(g)
 
     return g.compile()

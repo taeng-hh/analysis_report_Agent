@@ -188,4 +188,7 @@ def compute_metrics(state) -> dict:
         "events": internal["events"],
         "external": ext_for_llm,
         "cross_insights": {"by_trend": cross, "internal_only_popular (BL-08-4)": internal_only},
+        # need_data 로 추가 수집한 데이터 (검증이 요청한 항목별). 없으면 빈 목록
+        "supplementary_data": {"internal": internal.get("supplementary", []),
+                               "external": external.get("supplementary", [])},
     }
