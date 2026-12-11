@@ -1,18 +1,107 @@
 """[1단계 대체] 파일 기반 수집 노드 — DB·수집 LLM 없이 local_demo/data 의 CSV 를 읽는다.
 
 - collect_internal: 사용자 단위 원본(CSV) → 개인정보 없는 '집계 통계'만 반환 (README 팀 규칙)
-- collect_external: 외부 트렌드 CSV → 출처 없는 행 제외, 신선도·등급 표시 후 반환
+- collect_external: 외부 트렌드 CSV → 출처 없는 행·리포트 기간 이후 게시 자료 제외, 신선도·등급 표시 후 반환
+
+리포트 기간: state 의 period_start / period_end (YYYY-MM-DD). 없으면 DEFAULT_PERIOD.
+비교 기간은 리포트 기간 바로 앞의 같은 길이 기간으로 자동 계산한다 (예: 12/07~12/13 → 11/30~12/06).
+사용자 요청("이번주", "지난주")을 기간으로 바꾸는 규칙은 plan_period() 참고.
 """
-from datetime import date
+import os
+from datetime import date, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import pandas as pd
 
 DATA = Path(__file__).resolve().parent.parent / "data"
-PERIOD = (date(2026, 11, 30), date(2026, 12, 6))
-COMPARE = (date(2026, 11, 23), date(2026, 11, 29))
-COLLECTED = date(2026, 12, 7)
+DEFAULT_PERIOD = (date(2026, 11, 30), date(2026, 12, 6))  # 기간 미지정 시 (CLI 기본값)
 MIN_CELL = 5  # [VC-05-3] 최소 집계 인원
+
+
+# ── 리포트 기간 ──────────────────────────────────────────────────────────────
+class PeriodError(ValueError):
+    """요청 기간으로 리포트를 만들 수 없음 (메시지는 사용자 안내 문구)."""
+
+
+def today() -> date:
+    """오늘 날짜. 시연·시험용으로 DEMO_TODAY=YYYY-MM-DD 로 바꿀 수 있다."""
+    value = os.getenv("DEMO_TODAY")
+    return date.fromisoformat(value) if value else date.today()
+
+
+@lru_cache(maxsize=1)
+def data_range() -> tuple[date, date]:
+    """활동 데이터(접속 로그)가 있는 첫날·마지막 날."""
+    days = _read("sessions.csv")["login_at"].str[:10]
+    return date.fromisoformat(days.min()), date.fromisoformat(days.max())
+
+
+def compare_of(period: tuple[date, date]) -> tuple[date, date]:
+    """비교 기간 = 리포트 기간 바로 앞의 같은 길이 기간."""
+    length = (period[1] - period[0]).days + 1
+    end = period[0] - timedelta(days=1)
+    return end - timedelta(days=length - 1), end
+
+
+def resolve_period(state) -> tuple[tuple[date, date], tuple[date, date]]:
+    """state 의 리포트 기간과 비교 기간."""
+    start, end = state.get("period_start"), state.get("period_end")
+    period = (date.fromisoformat(start), date.fromisoformat(end)) if start and end else DEFAULT_PERIOD
+    return period, compare_of(period)
+
+
+def latest_full_week() -> tuple[date, date]:
+    """데이터로 만들 수 있는 가장 최근의 월~일 한 주 (비교 주 포함)."""
+    first, last = data_range()
+    end = last - timedelta(days=(last.weekday() + 1) % 7)  # last 이하의 가장 가까운 일요일
+    start = end - timedelta(days=6)
+    if compare_of((start, end))[0] < first:
+        raise PeriodError("비교 기간까지 포함한 한 주 분량의 데이터가 없습니다.")
+    return start, end
+
+
+def plan_period(start: date | None, end: date | None, now: date | None = None) -> tuple[date, date, list[str]]:
+    """요청 기간 → 실제 리포트 기간 (시작, 끝, 안내 문구 목록). 만들 수 없으면 PeriodError.
+
+    - 기간을 말하지 않았으면: 오늘 기준 지난주(월~일, 다 끝난 가장 최근 주)
+    - 오늘 이후 날짜는 오늘까지로 자름 (예: 이번주 = 이번 주 월요일 ~ 오늘)
+    - 데이터 마지막 날 이후는 데이터 마지막 날까지로 자름
+    - 비교 기간(같은 길이 직전 기간)의 데이터도 있어야 함
+    """
+    now = now or today()
+    first, last = data_range()
+    notes = []
+    if not start and not end:
+        this_monday = now - timedelta(days=now.weekday())
+        start, end = this_monday - timedelta(days=7), this_monday - timedelta(days=1)
+        notes.append(f"기간을 말하지 않아 오늘({now}) 기준 지난주로 작성합니다.")
+    start, end = start or end, end or start
+    if start > end:
+        start, end = end, start
+    if end > now:
+        end = now
+        notes.append(f"오늘({now}) 이후는 아직 데이터가 없어 오늘까지로 집계합니다.")
+    if end > last:
+        end = last
+        notes.append(f"데이터가 {last} 까지만 있어 {last} 까지로 집계합니다.")
+
+    suggest = ""
+    try:
+        w = latest_full_week()
+        suggest = f"\n\n만들 수 있는 가장 최근 주간 리포트는 **{w[0]} ~ {w[1]}** 입니다. 이 기간으로 만들어 드릴까요?"
+    except PeriodError:
+        pass
+    available = f"현재 데이터 기간: **{first} ~ {last}** (비교 기간 데이터가 필요해 리포트는 그 이후 구간만 가능)"
+    if start > end:
+        raise PeriodError(f"요청하신 기간은 아직 데이터가 없어 리포트를 만들 수 없어요.\n\n{available}{suggest}")
+    if compare_of((start, end))[0] < first:
+        raise PeriodError(f"요청하신 기간(**{start} ~ {end}**)은 비교할 직전 기간 데이터가 없어 리포트를 만들 수 없어요.\n\n"
+                          f"{available}{suggest}")
+    length = (end - start).days + 1
+    if length != 7:
+        notes.append(f"집계 기간이 {length}일이라 비교 기간도 직전 {length}일로 맞춥니다 (판정 기준은 주간 기준).")
+    return start, end, notes
 
 
 def _read(name: str, folder: str = "internal") -> pd.DataFrame:
@@ -46,6 +135,7 @@ def _payment_block(pay: pd.DataFrame, sessions: pd.DataFrame, period) -> dict:
 
 
 def collect_internal(state) -> dict:
+    PERIOD, COMPARE = resolve_period(state)
     users, items = _read("users.csv"), _read("items.csv")
     sessions, logs = _read("sessions.csv"), _read("outfit_logs.csv")
     pay, inv = _read("payments.csv"), _read("inventory.csv")
@@ -78,10 +168,16 @@ def collect_internal(state) -> dict:
         item_rows.append(row)
 
     # 사용자 세그먼트 (가입 경과일·마지막 접속 경과일 — 단일 기준으로만 나눔, [VC-05-4])
+    # 기준일 = 리포트 기간 마지막 날. 그 뒤에 가입한 사용자는 빼고,
+    # 마지막 접속일은 users.csv 의 현재값이 기준일 이후면 기준일까지의 접속 로그에서 다시 구한다 (미래 값 혼입 방지)
+    end_iso = PERIOD[1].isoformat()
     ref = pd.Timestamp(PERIOD[1])
-    u = users.copy()
+    u = users[users["first_play_date"] <= end_iso].copy()
     u["tenure"] = (ref - pd.to_datetime(u["first_play_date"])).dt.days
-    u["idle"] = (ref - pd.to_datetime(u["last_login_at"].str[:10])).dt.days
+    snapshot = u["last_login_at"].str[:10]
+    last_by_log = sessions[sessions["login_at"].str[:10] <= end_iso].groupby("user_id")["login_at"].max().str[:10]
+    last_login = snapshot.where(snapshot <= end_iso, u["user_id"].map(last_by_log))
+    u["idle"] = (ref - pd.to_datetime(last_login)).dt.days  # 알 수 없으면 NaN → 어느 구간에도 안 들어감
     done = pay[(pay.status == "완료") & _in(pay["paid_at"], PERIOD)]
     rev_by_user = done.groupby("user_id")["amount"].sum()
     active_this = set(sessions[_in(sessions["login_at"], PERIOD)]["user_id"])
@@ -128,12 +224,14 @@ def collect_internal(state) -> dict:
         "payment_summary": payment_summary,
         "outfit_usage": {"items": item_rows, "total_wear_count": total_wear, "style_tag_wear_count": style},
         "user_segments": user_segments,
-        "events": events.to_dict("records"),
+        # 리포트 기간 이후에 시작하는 이벤트는 넣지 않음 (미공개 일정 노출 방지, [VC-03-2])
+        "events": events[events["start_date"] <= end_iso].to_dict("records"),
     }
 
     # need_data 로 들어온 내부 데이터 추가 요청 처리 (이전 회차에 모은 추가 데이터는 유지)
     requests = [r for r in state.get("data_requests", []) if r.get("source") == "internal"]
-    ctx = {"pay": pay, "sessions": sessions, "users": users, "logs": logs, "events": events, "items": items}
+    ctx = {"pay": pay, "sessions": sessions, "users": users, "logs": logs, "events": events, "items": items,
+           "period": PERIOD, "compare": COMPARE}
     supplementary, log = fulfill_internal_requests(requests, ctx)
     internal["supplementary"] = state.get("internal_data", {}).get("supplementary", []) + supplementary
     return {"internal_data": internal, "request_log": log}
@@ -149,6 +247,7 @@ def _days(start: date, end: date) -> list[str]:
 
 
 def _daily_trend(ctx) -> dict:
+    PERIOD, COMPARE = ctx["period"], ctx["compare"]
     pay, sessions = ctx["pay"], ctx["sessions"]
     rows = []
     for day in _days(COMPARE[0], PERIOD[1]):
@@ -162,6 +261,7 @@ def _daily_trend(ctx) -> dict:
 
 
 def _event_performance(ctx) -> dict:
+    PERIOD, COMPARE = ctx["period"], ctx["compare"]
     pay, logs = ctx["pay"], ctx["logs"]
     rows = []
     for ev in ctx["events"].to_dict("records"):
@@ -183,6 +283,7 @@ def _event_performance(ctx) -> dict:
 
 
 def _refund_detail(ctx) -> dict:
+    PERIOD, COMPARE = ctx["period"], ctx["compare"]
     pay = ctx["pay"]
     rows = []
     for key, period in (("이번 기간", PERIOD), ("비교 기간", COMPARE)):
@@ -193,6 +294,7 @@ def _refund_detail(ctx) -> dict:
 
 
 def _store_os(ctx) -> dict:
+    PERIOD, COMPARE = ctx["period"], ctx["compare"]
     pay, sessions, users = ctx["pay"], ctx["sessions"], ctx["users"]
     store = []
     for key, period in (("이번 기간", PERIOD), ("비교 기간", COMPARE)):
@@ -206,6 +308,7 @@ def _store_os(ctx) -> dict:
 
 
 def _session_engagement(ctx) -> dict:
+    PERIOD, COMPARE = ctx["period"], ctx["compare"]
     s = ctx["sessions"]
     rows = []
     for key, period in (("이번 기간", PERIOD), ("비교 기간", COMPARE)):
@@ -220,6 +323,7 @@ def _session_engagement(ctx) -> dict:
 
 
 def _demographics(ctx) -> dict:
+    PERIOD, COMPARE = ctx["period"], ctx["compare"]
     pay, users = ctx["pay"], ctx["users"]
     done = pay[_in(pay["paid_at"], PERIOD) & (pay.status == "완료")]
     rev = done.groupby("user_id")["amount"].sum()
@@ -273,15 +377,29 @@ def fulfill_internal_requests(requests: list[dict], ctx: dict) -> tuple[list[dic
     return supplementary, log
 
 
-def _freshness(published: str) -> str:
+def _published_date(published: str) -> date | None:
     if not published:
+        return None
+    return date.fromisoformat(published + ("-01" if len(published) == 7 else "-01-01" if len(published) == 4 else ""))
+
+
+def _freshness(published: str, ref: date) -> str:
+    p = _published_date(published)
+    if not p:
         return "게시일 미상"
-    p = published + ("-01" if len(published) == 7 else "-01-01" if len(published) == 4 else "")
-    days = (COLLECTED - date.fromisoformat(p)).days
+    days = (ref - p).days
     return "최근 30일 이내" if days <= 30 else f"지난 트렌드({days}일 경과)"
 
 
+def published_by(published: str, period_end: date) -> bool:
+    """리포트 기간 마지막 날까지 게시된 자료인지 (게시일 미상은 포함)."""
+    p = _published_date(published)
+    return p is None or p <= period_end
+
+
 def collect_external(state) -> dict:
+    period, _ = resolve_period(state)
+    ref = period[1] + timedelta(days=1)  # 신선도 기준일 = 리포트 기간 다음 날 (그 시점에 수집했다고 봄)
     out = {"fashion_trends": [], "popular_characters": [], "excluded": []}
     for name, key in (("fashion_trends.csv", "fashion_trends"), ("popular_characters.csv", "popular_characters")):
         df = _read(name, "external")
@@ -290,8 +408,10 @@ def collect_external(state) -> dict:
                 out["excluded"].append({"item": r.get("keyword") or r.get("character_name"),
                                         "reason": "출처 없음 — 외부 데이터 출처 필수 규칙으로 제외"})
                 continue
+            if not published_by(r["published_date"], period[1]):
+                continue  # 리포트 기간 이후 게시 자료 — 그 시점엔 없던 정보라 제외
             r["source"] = f"{r['source_name']}, {r['published_date'] or '날짜 미상'}"
-            r["freshness"] = _freshness(r["published_date"])
+            r["freshness"] = _freshness(r["published_date"], ref)
             if r["source_grade"] == "C":
                 r["grade_rule"] = "C등급: 단독 근거 금지, A/B 와 교차 확인 시 보조로만 사용"
             if "match_tags" in r:

@@ -38,6 +38,8 @@ class VerificationResult(TypedDict, total=False):
 class ReportState(TypedDict, total=False):
     # 입력
     request: str                      # 예: "12월 1주차 운영 리포트"
+    period_start: str                 # 리포트 기간 시작 (YYYY-MM-DD). 비교 기간은 직전 같은 길이로 수집 단계가 계산
+    period_end: str                   # 리포트 기간 끝 (YYYY-MM-DD)
 
     # 1단계: 수집
     internal_data: InternalData

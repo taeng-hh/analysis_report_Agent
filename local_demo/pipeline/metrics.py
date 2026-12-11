@@ -86,7 +86,7 @@ def compute_metrics(state) -> dict:
                    and pct_change(r["wear_users_this"], r["wear_users_compare"]) >= 30]
 
     from datetime import date
-    start = date(2026, 11, 30)
+    start = date.fromisoformat(internal["period"].split(" ~ ")[0])  # 리포트 기간 시작일
     eligible = [r for r in items if (start - date.fromisoformat(r["release_date"])).days >= 30 and r["price"] > 0 and r["owners"] >= 5]
     for r in eligible:
         r["_rate"] = round(r["wear_users_this"] / r["owners"] * 100, 1) if r["owners"] else 0.0  # BL-04-3

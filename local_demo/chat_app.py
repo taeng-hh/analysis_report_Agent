@@ -6,7 +6,8 @@
     → 브라우저에서 http://localhost:8501
 
 할 수 있는 것 (메시지마다 LLM 이 의도를 분류):
-- report   : "지난주 운영 리포트 만들어줘" → 기간 확인 후 run_demo.run_report() 실행 (수 분 소요)
+- report   : "이번주 운영 리포트 만들어줘" → 오늘 날짜 기준으로 기간 계산·데이터 범위 확인 후
+             run_demo.run_report() 실행 (기간 규칙: pipeline/collectors.py 의 plan_period)
 - followup : "매출이 왜 올랐어?" → 생성된 리포트·분석 결과(JSON)만 근거로 답변
              (리포트가 아직 없으면 LLM 없이 계산한 분석 결과로 답변)
 - chat     : 인사·일상 대화·일반 질문 → 자유롭게 답변 (서비스 수치는 지어내지 않음)
@@ -25,14 +26,17 @@ from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_demo  # noqa: E402  (프로젝트 루트로 이동, .env 로드, sys.path 설정)
-from pipeline.collectors import COMPARE, PERIOD  # noqa: E402
+from pipeline.collectors import (PeriodError, compare_of, data_range, latest_full_week,  # noqa: E402
+                                 plan_period, today)
 from pipeline.export import markdown_to_pdf  # noqa: E402
 
 HISTORY_TURNS = 8  # LLM 에 넘길 최근 대화 수
 
+DATA_FIRST, DATA_LAST = data_range()
 WELCOME = (
     "안녕하세요! 포켓트윈 운영 리포트 챗봇입니다.\n\n"
-    f"- **리포트 생성**: \"지난주 운영 리포트 만들어줘\" (데이터 기간 {PERIOD[0]} ~ {PERIOD[1]})\n"
+    "- **리포트 생성**: \"이번주 운영 리포트 만들어줘\", \"지난주 리포트\", \"12월 1주차 리포트\" "
+    f"(오늘 {today()} 기준으로 기간 계산 · 데이터 기간 {DATA_FIRST} ~ {DATA_LAST})\n"
     "- **리포트 질문**: \"매출이 왜 올랐어?\", \"운영 제안 1번 자세히 알려줘\"\n"
     "- **그 밖의 대화**: 궁금한 건 편하게 물어보세요."
 )
@@ -52,17 +56,21 @@ class Intent(BaseModel):
 
 
 ROUTER_PROMPT = """당신은 포켓트윈(캐릭터 꾸미기 앱) 운영 리포트 챗봇의 요청 분류기입니다.
-오늘 날짜: {today}
-리포트를 만들 수 있는 기간: {p0} ~ {p1} (비교 기간 {c0} ~ {c1})
+오늘 날짜: {today} ({weekday})
+보유 데이터 기간: {d0} ~ {d1}
 이 대화에서 이미 생성된 리포트: {has_report}
 
 [마지막 사용자 메시지]를 분류하세요.
 - report: 운영·주간 리포트를 새로 만들어 달라는 요청 (직전에 챗봇이 리포트 생성을 제안했고 사용자가 동의한 경우 포함)
 - followup: 리포트 내용이나 서비스 데이터(매출, 결제, 아이템, 사용자, 트렌드, 캐릭터, 운영 제안 등)에 대한 질문
 - chat: 인사, 일상 대화, 챗봇 사용법, 그 밖의 일반 질문
-report 이고 사용자가 기간을 말했으면('지난주', '12월 1주차' 등) 오늘 날짜를 기준으로 월요일~일요일 기간을 계산해
-period_start / period_end 를 채우세요. 'N월 M주차'는 그 달 1일이 들어 있는 주를 1주차로 봅니다.
-기간을 말하지 않았으면 비워 두세요.
+report 이고 사용자가 기간을 말했으면 오늘 날짜를 기준으로 계산해 period_start / period_end 를 채우세요.
+- '이번주' = 이번 주 월요일 ~ 이번 주 일요일 (아직 안 온 날짜는 시스템이 오늘까지로 자릅니다)
+- '지난주' = 지난주 월요일 ~ 일요일, '지지난주' = 그 전 주
+- '최근 일주일', '최근 7일' = 오늘 포함 7일 (오늘-6일 ~ 오늘)
+- 'N월 M주차' = 그 달 1일이 들어 있는 주를 1주차로 보고 월요일 ~ 일요일
+- 날짜를 직접 말하면 그 날짜 그대로
+기간을 말하지 않았으면 비워 두세요 (시스템이 지난주로 정합니다). 보유 데이터 기간 밖이어도 계산한 그대로 채우세요.
 
 [최근 대화]
 {history}
@@ -85,13 +93,17 @@ FOLLOWUP_SYSTEM = """당신은 포켓트윈(캐릭터 꾸미기 앱) 서비스 �
 
 CHAT_SYSTEM = """당신은 포켓트윈(캐릭터 꾸미기 앱) 서비스 운영팀을 돕는 친절한 챗봇입니다. 한국어로 자연스럽게 답하세요.
 - 인사, 일상 대화, 일반 지식 질문에는 평소처럼 답하세요.
-- 이 챗봇으로 할 수 있는 일: 주간 운영 리포트 생성(데이터 기간 {p0} ~ {p1}), 리포트·서비스 데이터에 대한 질문.
+- 이 챗봇으로 할 수 있는 일: 주간 운영 리포트 생성(예: "이번주 리포트", 보유 데이터 기간 {d0} ~ {d1}), 리포트·서비스 데이터에 대한 질문.
 - 포켓트윈의 실제 수치나 내부 데이터는 지어내지 마세요. 필요하면 리포트를 만들거나 데이터 질문을 해 달라고 안내하세요.
 오늘 날짜: {today}"""
 
 
 def _period_vars() -> dict:
-    return {"p0": PERIOD[0], "p1": PERIOD[1], "c0": COMPARE[0], "c1": COMPARE[1]}
+    """프롬프트용 기간 값: 최근 리포트의 기간(없으면 기본 분석 기간)과 보유 데이터 기간."""
+    report = st.session_state.get("report")
+    p = report["period"] if report and report.get("period") else latest_full_week()
+    c = compare_of(p)
+    return {"p0": p[0], "p1": p[1], "c0": c[0], "c1": c[1], "d0": DATA_FIRST, "d1": DATA_LAST}
 
 
 def _history_for_llm(messages: list[dict]) -> list[dict]:
@@ -106,7 +118,9 @@ def _history_for_llm(messages: list[dict]) -> list[dict]:
 def classify(messages: list[dict], has_report: bool) -> Intent:
     history = "\n".join(f"{'사용자' if m['role'] == 'user' else '챗봇'}: {m['content'][:300]}"
                         for m in _history_for_llm(messages)) or "(없음)"
-    prompt = ROUTER_PROMPT.format(today=date.today(), has_report="있음" if has_report else "없음",
+    now = today()
+    prompt = ROUTER_PROMPT.format(today=now, weekday="월화수목금토일"[now.weekday()] + "요일",
+                                  has_report="있음" if has_report else "없음",
                                   history=history, message=messages[-1]["content"], **_period_vars())
     return get_llm().with_structured_output(Intent).invoke(prompt)
 
@@ -125,8 +139,9 @@ def stream_answer(system: str, messages: list[dict]):
 # ── 데이터 ──────────────────────────────────────────────────────────────────
 @st.cache_data(show_spinner=False)
 def base_analysis() -> dict:
-    """리포트 없이 질문했을 때 쓸 분석 결과 (CSV 수집 + 지표 계산, LLM 호출 없음)."""
-    state: dict = {"request": ""}
+    """리포트 없이 질문했을 때 쓸 분석 결과 — 데이터가 있는 가장 최근 주 (CSV 수집 + 지표 계산, LLM 호출 없음)."""
+    p = latest_full_week()
+    state: dict = {"request": "", "period_start": p[0].isoformat(), "period_end": p[1].isoformat()}
     state.update(run_demo.collect_internal(state))
     state.update(run_demo.collect_external(state))
     return run_demo.compute_metrics(state)
@@ -139,23 +154,9 @@ def _parse_date(value: str | None) -> date | None:
         return None
 
 
-def period_problem(intent: Intent) -> str | None:
-    """요청 기간이 데이터 기간과 4일 이상 겹치지 않으면 안내 문구 반환."""
-    start, end = _parse_date(intent.period_start), _parse_date(intent.period_end)
-    if not start and not end:
-        return None
-    start, end = start or end, end or start
-    overlap = (min(end, PERIOD[1]) - max(start, PERIOD[0])).days + 1
-    if overlap >= 4:
-        return None
-    return (f"요청하신 기간(**{start} ~ {end}**)은 데이터가 없어 리포트를 만들 수 없어요.\n\n"
-            f"현재 데모 데이터로는 **{PERIOD[0]} ~ {PERIOD[1]}** (비교: {COMPARE[0]} ~ {COMPARE[1]}) "
-            "리포트만 만들 수 있습니다. 이 기간으로 만들어 드릴까요?")
-
-
-def report_files(raw: str) -> dict:
+def report_files(raw: str, period: tuple[date, date]) -> dict:
     """다운로드용 파일: md(원문 그대로) + pdf(변환 실패 시 오류 문구)."""
-    base = f"report_{PERIOD[0]}_{PERIOD[1]}"
+    base = f"report_{period[0]}_{period[1]}"
     files = {"md": raw, "pdf": None, "pdf_error": None, "name": base}
     try:
         files["pdf"] = markdown_to_pdf(raw)
@@ -182,15 +183,20 @@ def strip_status(report: str) -> str:
 
 # ── 처리 ────────────────────────────────────────────────────────────────────
 def handle_report(intent: Intent) -> dict:
-    problem = period_problem(intent)
-    if problem:
-        st.markdown(problem)
-        return {"role": "assistant", "content": problem}
+    # 기간: LLM 은 말을 날짜로 바꾸기만 하고(intent), 오늘·데이터 범위에 맞춰 자르고 확인하는 건 코드(plan_period)
+    try:
+        start, end, notes = plan_period(_parse_date(intent.period_start), _parse_date(intent.period_end))
+    except PeriodError as e:
+        st.markdown(str(e))
+        return {"role": "assistant", "content": str(e)}
+    compare = compare_of((start, end))
+    st.markdown(f"리포트 기간 **{start} ~ {end}** (비교 기간 {compare[0]} ~ {compare[1]})"
+                + "".join(f"\n- {n}" for n in notes))
 
     user_text = st.session_state.messages[-1]["content"]
-    request = f"{PERIOD[0]} ~ {PERIOD[1]} 주간 운영 리포트 (사용자 요청: {user_text})"
+    request = f"{start} ~ {end} 운영 리포트 (비교 기간 {compare[0]} ~ {compare[1]}, 사용자 요청: {user_text})"
     with st.status("리포트 생성 중… 초안·검증을 반복해 수 분 걸릴 수 있어요", expanded=True) as box:
-        result = run_demo.run_report(request, on_progress=st.write)
+        result = run_demo.run_report(request, on_progress=st.write, period=(start, end))
         box.update(label=f"리포트 생성 끝 — {result['status']}",
                    state="complete" if result["completed"] else "error", expanded=False)
 
@@ -202,9 +208,9 @@ def handle_report(intent: Intent) -> dict:
         st.info(f"예비 모델로 전환된 호출 {len(result['fallback_events'])}건: {', '.join(result['fallback_events'])}")
     st.markdown(body)
     with st.spinner("다운로드 파일(MD·PDF) 준비 중…"):
-        files = report_files(result["report"])
+        files = report_files(result["report"], (start, end))
     st.session_state.report = {"text": body, "raw": result["report"], "status": result["status"],
-                               "analysis": result["analysis"], "files": files}
+                               "analysis": result["analysis"], "files": files, "period": (start, end)}
     return {"role": "assistant", "content": body, "kind": "report", "status": result["status"], "files": files}
 
 
@@ -220,7 +226,7 @@ def handle_followup() -> dict:
 
 
 def handle_chat() -> dict:
-    system = CHAT_SYSTEM.format(today=date.today(), **_period_vars())
+    system = CHAT_SYSTEM.format(today=today(), **_period_vars())
     text = st.write_stream(stream_answer(system, st.session_state.messages))
     return {"role": "assistant", "content": text}
 
@@ -237,7 +243,7 @@ def render(message: dict, key: str = "") -> None:
 # ── 화면 ────────────────────────────────────────────────────────────────────
 st.set_page_config(page_title="포켓트윈 리포트 챗봇", page_icon="📊")
 st.title("포켓트윈 운영 리포트 챗봇")
-st.caption(f"로컬 데모(가상 데이터) · 데이터 기간 {PERIOD[0]} ~ {PERIOD[1]} · 모델 {run_demo.DEMO_MODEL}")
+st.caption(f"로컬 데모(가상 데이터) · 오늘 {today()} · 데이터 기간 {DATA_FIRST} ~ {DATA_LAST} · 모델 {run_demo.DEMO_MODEL}")
 
 if "messages" not in st.session_state:
     st.session_state.messages = [{"role": "assistant", "content": WELCOME}]

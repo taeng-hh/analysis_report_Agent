@@ -5,6 +5,8 @@
     .venv\\Scripts\\python.exe local_demo\\run_demo.py --no-llm        # 수집·지표 계산까지만 (LLM 호출 없음)
     .venv\\Scripts\\python.exe local_demo\\run_demo.py --no-external   # 외부 데이터 없음 상황 재현 (진단용)
     .venv\\Scripts\\python.exe local_demo\\run_demo.py --need-data-test  # need_data 추가 수집 경로 시험
+    .venv\\Scripts\\python.exe local_demo\\run_demo.py --start=2026-11-30 --end=2026-12-06  # 리포트 기간 지정
+        (기간을 안 주면 DEFAULT_PERIOD. 비교 기간은 직전 같은 길이 기간으로 자동 계산)
     챗봇(웹)으로 실행하려면 local_demo/chat_app.py 참고 — 같은 run_report() 를 사용한다.
 
 결과: local_demo/outputs/
@@ -34,7 +36,8 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(ROOT / ".env")
 
 from pipeline import trace  # noqa: E402
-from pipeline.collectors import DATA, collect_external, collect_internal  # noqa: E402
+from pipeline.collectors import (DATA, DEFAULT_PERIOD, PeriodError, collect_external,  # noqa: E402
+                                 collect_internal, compare_of, plan_period, published_by)
 from pipeline.metrics import compute_metrics  # noqa: E402
 from pipeline.trace import log, log_exception  # noqa: E402
 
@@ -112,14 +115,15 @@ def check_analyze_entry(state) -> bool:
     return ok
 
 
-def source_appendix() -> str:
+def source_appendix(period_end=None) -> str:
+    """외부 자료 출처 링크 부록. period_end 를 주면 그날까지 게시된 자료만 (수집 단계와 같은 기준)."""
     import csv
     lines = ["", "---", "", "### 부록 — 외부 데이터 출처 링크", "",
              "| ID | 항목 | 출처 | 등급 | 게시일 | 링크 |", "|---|---|---|---|---|---|"]
     for name, key in (("fashion_trends.csv", "keyword"), ("popular_characters.csv", "character_name")):
         with open(DATA / "external" / name, encoding="utf-8-sig") as f:
             for r in csv.DictReader(f):
-                if r["source_name"]:
+                if r["source_name"] and (period_end is None or published_by(r["published_date"], period_end)):
                     rid = r.get("trend_id") or r.get("char_id")
                     lines.append(f"| {rid} | {r[key]} | {r['source_name']} | {r['source_grade']} | "
                                  f"{r['published_date'] or '미상'} | {r['source_url']} |")
@@ -241,7 +245,7 @@ def build_demo_graph(history: list[dict]):
         log("[최종] finalize 시작")
         out = verifier.finalize(state)
         out["final_report"] = (f"<!-- 검증 상태: {verification_status(history)} -->\n\n"
-                               + out["final_report"] + source_appendix())
+                               + out["final_report"] + source_appendix(_period_end(state)))
         log(f"[최종] finalize 종료 ({len(out['final_report']):,}자)")
         return out
 
@@ -254,6 +258,11 @@ def build_demo_graph(history: list[dict]):
     g.add_node("finalize", finalize)
     add_report_edges(g)  # 팀 그래프와 같은 연결 (need_data → 필요한 수집 노드만)
     return g.compile()
+
+
+def _period_end(state):
+    from datetime import date
+    return date.fromisoformat(state["period_end"]) if state.get("period_end") else DEFAULT_PERIOD[1]
 
 
 def _requests_for(state, source: str) -> str:
@@ -292,15 +301,21 @@ def force_need_data(result: dict) -> dict:
     return {**result, "verification": v, "data_requests": reqs}
 
 
-def run_report(request: str, on_progress: Callable[[str], None] = print) -> dict:
+def run_report(request: str, on_progress: Callable[[str], None] = print, period=None) -> dict:
     """리포트 1건 생성 (CLI·챗봇 공용).
+
+    period: (시작일, 종료일) date 튜플 — plan_period() 로 확인한 값. 없으면 DEFAULT_PERIOD.
+    비교 기간은 수집 단계에서 직전 같은 길이 기간으로 자동 계산된다.
 
     진행 메시지는 on_progress 로 전달한다. 그래프 노드는 LangGraph 작업 스레드에서 돌지만
     on_progress 는 이 함수를 호출한 스레드에서만 불린다 (Streamlit 화면 출력용).
 
     반환: report(최종 마크다운, 첫 줄은 검증 상태 주석), status, completed, analysis, history, path,
-          needs_review(운영자 검토 필요), review_reasons(미해결 항목), fallback_events(예비 모델 전환 기록)
+          needs_review(운영자 검토 필요), review_reasons(미해결 항목), fallback_events(예비 모델 전환 기록),
+          period / compare_period(리포트·비교 기간 문자열)
     """
+    period = period or DEFAULT_PERIOD
+    compare = compare_of(period)
     OUT.mkdir(exist_ok=True)
     trace.setup(OUT)
     for f in OUT.glob("4_draft_r*.md"):
@@ -309,15 +324,18 @@ def run_report(request: str, on_progress: Callable[[str], None] = print) -> dict
     history: list[dict] = []
     trace.fallback_events.clear()
     graph = build_demo_graph(history)
-    on_progress(f"요청: {request} / 모델: {DEMO_MODEL} (예비: {DEMO_FALLBACK_MODEL or '없음'})")
-    log(f"[실행] 요청={request!r}, 모델={DEMO_MODEL}, 예비 모델={DEMO_FALLBACK_MODEL or '없음'}, "
+    on_progress(f"요청: {request} / 기간: {period[0]} ~ {period[1]} (비교 {compare[0]} ~ {compare[1]}) "
+                f"/ 모델: {DEMO_MODEL} (예비: {DEMO_FALLBACK_MODEL or '없음'})")
+    log(f"[실행] 요청={request!r}, 기간={period[0]} ~ {period[1]}, 비교={compare[0]} ~ {compare[1]}, "
+        f"모델={DEMO_MODEL}, 예비 모델={DEMO_FALLBACK_MODEL or '없음'}, "
         f"외부 데이터={'없음(재현)' if EMPTY_EXTERNAL else 'CSV'}")
 
     state: dict = {}
     rounds = 0
     last_node = "(없음)"
     try:
-        for mode, chunk in graph.stream({"request": request, "revision_count": 0},
+        for mode, chunk in graph.stream({"request": request, "revision_count": 0, "period_start": period[0].isoformat(),
+                                         "period_end": period[1].isoformat()},
                                         stream_mode=["updates", "values"]):
             if mode == "values":
                 state = chunk
@@ -353,7 +371,7 @@ def run_report(request: str, on_progress: Callable[[str], None] = print) -> dict
     else:
         # 정상 흐름에서는 오지 않는 경로 (그래프가 finalize 없이 끝난 경우 대비)
         status = "미완료 — 그래프가 최종본 없이 종료, 마지막 초안을 대신 저장 (5_verification.json·trace 로그 참고)"
-        report = f"<!-- 검증 상태: {status} -->\n\n" + state.get("draft", "") + source_appendix()
+        report = f"<!-- 검증 상태: {status} -->\n\n" + state.get("draft", "") + source_appendix(period[1])
         on_progress(f"[중단] {status}")
         log(f"[중단] {status}")
 
@@ -373,7 +391,24 @@ def run_report(request: str, on_progress: Callable[[str], None] = print) -> dict
             "analysis": state.get("analysis", {}), "history": history, "path": path,
             "needs_review": bool(state.get("needs_human_review")),
             "review_reasons": state.get("review_reasons", []),
-            "fallback_events": list(trace.fallback_events)}
+            "fallback_events": list(trace.fallback_events),
+            "period": f"{period[0]} ~ {period[1]}", "compare_period": f"{compare[0]} ~ {compare[1]}"}
+
+
+def cli_period():
+    """--start=YYYY-MM-DD --end=YYYY-MM-DD (둘 다 없으면 DEFAULT_PERIOD). 데이터 범위는 plan_period 로 확인."""
+    from datetime import date
+    args = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith(("--start=", "--end=")))
+    if not args:
+        return DEFAULT_PERIOD
+    start, end = (date.fromisoformat(args[k]) if args.get(k) else None for k in ("start", "end"))
+    try:
+        s, e, notes = plan_period(start, end, now=date.max)  # CLI 는 '오늘' 제한 없이 데이터 범위만 확인
+    except PeriodError as err:
+        sys.exit(str(err).replace("**", ""))
+    for n in notes:
+        print(f"[기간] {n}")
+    return s, e
 
 
 def main():
@@ -381,9 +416,10 @@ def main():
     trace.setup(OUT)
     no_llm = "--no-llm" in sys.argv
     request = next((a for a in sys.argv[1:] if not a.startswith("--")), "12월 1주차 운영 리포트")
+    period = cli_period()
 
     if no_llm:
-        state = {"request": request}
+        state = {"request": request, "period_start": period[0].isoformat(), "period_end": period[1].isoformat()}
         state.update(collect_internal(state))
         state.update(EMPTY_EXTERNAL_DATA if EMPTY_EXTERNAL else collect_external(state))
         log(f"[임시출력] external_data = {summarize(state['external_data'])}")
@@ -395,7 +431,7 @@ def main():
         return
 
     try:
-        result = run_report(request)
+        result = run_report(request, period=period)
     except Exception as e:
         log(f"[실행] 비정상 종료: {trace.describe_error(e)}")
         raise
