@@ -28,7 +28,8 @@ from pydantic import BaseModel, Field
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_demo  # noqa: E402  (프로젝트 루트로 이동, .env 로드, sys.path 설정)
 from pipeline.collectors import (COMPARE_BASIS_LABEL, PeriodError, compare_of, data_range,  # noqa: E402
-                                 latest_full_week, plan_period, today)
+                                 latest_full_week, parse_compare_basis, parse_period_text, plan_period,
+                                 today)
 from pipeline.export import markdown_to_pdf  # noqa: E402
 
 HISTORY_TURNS = 8  # LLM 에 넘길 최근 대화 수
@@ -192,15 +193,27 @@ def strip_status(report: str) -> str:
 
 # ── 처리 ────────────────────────────────────────────────────────────────────
 def _plan(intent: Intent):
-    """요청 기간 확정. 직전에 '잘린 기간으로 만들까요?'라고 물었고(pending_period) 이번 요청이 그 기간이면 확인된 것으로 본다."""
-    start, end = _parse_date(intent.period_start), _parse_date(intent.period_end)
+    """요청 기간 확정.
+    1) 사용자 문장에서 코드가 알아보는 기간 표현('이번주', '최근 2주', '12월 한 달', 날짜 등)이 있으면 코드 계산값을 쓴다
+    2) 없으면 LLM(intent)이 계산한 날짜를 쓴다 (예: '그 기간으로', 코드가 모르는 표현)
+    직전에 '잘린 기간으로 만들까요?'라고 물었고(pending_period) 이번 요청이 그 기간이면 확인된 것으로 본다."""
+    text = st.session_state.messages[-1]["content"]
+    parsed = parse_period_text(text)
+    if parsed:
+        start, end, source = parsed[0], parsed[1], f"'{parsed[2]}' → {parsed[0]} ~ {parsed[1]} (코드 계산)"
+    else:
+        start, end = _parse_date(intent.period_start), _parse_date(intent.period_end)
+        source = f"LLM 해석 → {start} ~ {end}" if start or end else None
+    basis = parse_compare_basis(text) or intent.compare_basis
     pending = st.session_state.get("pending_period")
     st.session_state.pending_period = None
     if pending and not start and not end:  # "응", "그렇게 해줘" — 기간 없이 동의
-        start, end = pending["start"], pending["end"]
-    plan = plan_period(start, end, compare_basis=intent.compare_basis)
+        start, end, source = pending["start"], pending["end"], None
+    plan = plan_period(start, end, compare_basis=basis)
     if plan.confirm and pending and (plan.start, plan.end) == (pending["start"], pending["end"]):
         plan = plan._replace(confirm=None)  # 이미 물어본 그 기간에 동의함
+    if source:
+        plan = plan._replace(notes=[f"요청 기간: {source}"] + plan.notes)
     return plan
 
 

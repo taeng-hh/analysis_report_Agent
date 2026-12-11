@@ -62,8 +62,27 @@ def register_korean_font() -> None:
     _registered = True
 
 
+# 한글 글꼴(맑은 고딕 등)에 없는 기호 → 글꼴에 있는 비슷한 기호 (그대로 두면 PDF 에서 빈칸으로 나옴)
+# 예: LLM 이 증감에 쓰는 수학 마이너스 '−'(U+2212) 가 빠지면 '−9.4%' 가 '9.4%' 처럼 보여 의미가 뒤집힌다
+GLYPH_FALLBACK = {
+    "−": "-",    # − 수학 마이너스
+    "️": "",     # 이모지 표시 선택자 (⚠️ 의 뒷부분)
+    "⚠": "※",    # ⚠ 주의
+    "✅": "○",    # ✅
+    "\U0001f53c": "▲",  # 🔼 상승
+    "\U0001f53d": "▼",  # 🔽 하락
+    "➖": "-",    # ➖ 보합
+}
+
+
+def replace_missing_glyphs(text: str) -> str:
+    """글꼴에 없는 기호를 GLYPH_FALLBACK 으로 바꾼다 (PDF 전용 — MD 원문은 그대로)."""
+    return text.translate({ord(k): v for k, v in GLYPH_FALLBACK.items()})
+
+
 def markdown_to_html(md_text: str) -> str:
     md_text = re.sub(r"<!--.*?-->", "", md_text, flags=re.S)  # 검증 상태 주석 등 제거
+    md_text = replace_missing_glyphs(md_text)
     # LLM 이 쓰는 2칸 들여쓰기 하위 목록을 markdown 패키지가 인식하는 4칸 기준으로 맞춤
     md_text = re.sub(r"^( +)(?=[-*+] |\d+\. )", lambda m: " " * (len(m.group(1)) * 2), md_text, flags=re.M)
     body = markdown.markdown(md_text, extensions=["tables", "sane_lists", "fenced_code"])

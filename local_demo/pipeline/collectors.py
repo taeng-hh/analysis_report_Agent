@@ -106,6 +106,127 @@ def latest_full_week() -> tuple[date, date]:
     return start, end
 
 
+# ── 기간 표현 → 날짜 (코드 계산) ──────────────────────────────────────────────
+# 자주 쓰는 기간 표현은 LLM 에 맡기지 않고 여기서 계산한다 (같은 말이면 항상 같은 기간).
+# 여기서 못 알아본 표현만 챗봇 LLM 이 계산한 날짜를 쓴다.
+_NUM_WORDS = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9, "열": 10}
+_N = r"(\d+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)"
+
+
+def _n(token: str) -> int:
+    return int(token) if token.isdigit() else _NUM_WORDS[token]
+
+
+def _month_end(y: int, m: int) -> date:
+    return date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)
+
+
+def _minus_months(d: date, n: int) -> date:
+    y, m = divmod(d.year * 12 + d.month - 1 - n, 12)
+    return date(y, m + 1, min(d.day, _month_end(y, m + 1).day))
+
+
+def _recent_year(month: int, day: int, now: date) -> date:
+    """연도 없이 말한 '월·일' → 오늘 이전(포함)의 가장 최근 날짜."""
+    d = date(now.year, month, min(day, _month_end(now.year, month).day))
+    return d if d <= now else date(now.year - 1, month, min(day, _month_end(now.year - 1, month).day))
+
+
+def parse_period_text(text: str, now: date | None = None) -> tuple[date, date, str] | None:
+    """사용자 문장의 기간 표현 → (시작, 끝, 알아본 표현). 못 알아보면 None (→ LLM 이 계산한 값 사용).
+
+    우선순위: 날짜 직접 지정 > N월 M주차 > N분기 > N월(한 달) > 이번 달/지난달 > 최근·지난 N주/N개월/N일 > 이번주/지난주
+    """
+    import re
+    now = now or today()
+    t = text.replace(" ", "")
+    monday = now - timedelta(days=now.weekday())
+
+    # 1) 날짜 직접 지정: '12월 1일부터 2월 1일까지', '2026-12-01~2027-02-01', '12/1~2/1'
+    #    한글은 'N월 M일'('일' 필수 — '12월 1주차'를 날짜로 오인하지 않게), 숫자는 구분자(. - /) 형식
+    dates = re.findall(r"(?:(\d{4})년)?(\d{1,2})월(\d{1,2})일|(?:(\d{4})[.\-/])?(\d{1,2})[.\-/](\d{1,2})(?![\d%])", t)
+    dates = [(a or d, b or e, c or f) for a, b, c, d, e, f in dates]
+    if dates:
+        parsed = []
+        for y, m, d in dates[:2]:
+            m, d = int(m), int(d)
+            if not (1 <= m <= 12 and 1 <= d <= 31):
+                break
+            parsed.append(date(int(y), m, min(d, _month_end(int(y), m).day)) if y else (m, d))
+        if parsed:
+            start = parsed[0] if isinstance(parsed[0], date) else _recent_year(*parsed[0], now)
+            if len(parsed) == 1:  # 날짜 하나: '~부터'면 오늘까지, 아니면 그날 하루
+                return (start, now, "날짜 지정(부터 오늘까지)") if "부터" in t or "이후" in t else (start, start, "날짜 지정")
+            end = parsed[1]
+            if not isinstance(end, date):  # 연도 없는 끝 날짜: 시작과 같은 해, 시작보다 앞이면 다음 해
+                end = date(start.year, end[0], min(end[1], _month_end(start.year, end[0]).day))
+                if end < start:
+                    end = date(start.year + 1, end.month, min(end.day, _month_end(start.year + 1, end.month).day))
+            return start, end, "날짜 지정"
+
+    # 2) N월 M주차 / 첫째 주 — 그 달 1일이 들어 있는 주가 1주차, 월~일
+    m = re.search(r"(\d{1,2})월(\d|첫째?|둘째|셋째|넷째|다섯째)주", t)
+    if m and 1 <= int(m.group(1)) <= 12:
+        nth = {"첫": 1, "첫째": 1, "둘째": 2, "셋째": 3, "넷째": 4, "다섯째": 5}.get(m.group(2)) or int(m.group(2))
+        first = _recent_year(int(m.group(1)), 1, now)
+        start = first - timedelta(days=first.weekday()) + timedelta(weeks=nth - 1)
+        return start, start + timedelta(days=6), f"{m.group(1)}월 {nth}주차"
+
+    # 3) N분기
+    m = re.search(r"(\d{4}년)?([1-4])분기", t)
+    if m:
+        q = int(m.group(2))
+        y = int(m.group(1)[:4]) if m.group(1) else now.year if date(now.year, 3 * q - 2, 1) <= now else now.year - 1
+        return date(y, 3 * q - 2, 1), _month_end(y, 3 * q), f"{q}분기"
+
+    # 4) N월 / N월 한 달 (주차·일이 없는 경우)
+    m = re.search(r"(\d{4}년)?(\d{1,2})월(?!\d)", t)
+    if m and 1 <= int(m.group(2)) <= 12:
+        mon = int(m.group(2))
+        start = date(int(m.group(1)[:4]), mon, 1) if m.group(1) else _recent_year(mon, 1, now)
+        return start, _month_end(start.year, mon), f"{mon}월 한 달"
+
+    # 5) 이번 달 / 지난달
+    if re.search(r"이번달", t):
+        return now.replace(day=1), _month_end(now.year, now.month), "이번 달"
+    if re.search(r"(지난|저번)달", t):
+        prev = now.replace(day=1) - timedelta(days=1)
+        return prev.replace(day=1), prev, "지난달"
+
+    # 6) 최근·지난 N주 / N개월 / N일
+    m = re.search(r"(최근|지난)" + _N + r"주", t)
+    if m:
+        n = _n(m.group(2))
+        if m.group(1) == "최근":
+            return now - timedelta(days=7 * n - 1), now, f"최근 {n}주"
+        end = monday - timedelta(days=1)  # 지난주 일요일까지
+        return end - timedelta(days=7 * n - 1), end, f"지난 {n}주"
+    m = re.search(r"(?:최근|지난)" + _N + r"(?:개월|달)", t)
+    if m:
+        n = _n(m.group(1))
+        return _minus_months(now, n) + timedelta(days=1), now, f"최근 {n}개월"
+    m = re.search(r"최근(\d+)일", t)
+    if m:
+        return now - timedelta(days=int(m.group(1)) - 1), now, f"최근 {m.group(1)}일"
+    if re.search(r"최근(일주일|한주)", t):
+        return now - timedelta(days=6), now, "최근 일주일"
+
+    # 7) 이번주 / 지난주 / 지지난주
+    if "지지난주" in t:
+        return monday - timedelta(days=14), monday - timedelta(days=8), "지지난주"
+    if re.search(r"(지난|저번)주", t):
+        return monday - timedelta(days=7), monday - timedelta(days=1), "지난주"
+    if re.search(r"이번주|금주", t):
+        return monday, monday + timedelta(days=6), "이번주"
+    return None
+
+
+def parse_compare_basis(text: str) -> str | None:
+    """'작년 대비', '전년 동기' → yoy. 비교 기준을 말하지 않았으면 None (→ LLM 판단 사용)."""
+    import re
+    return "yoy" if re.search(r"작년|전년|지난\s*해", text) else None
+
+
 class PeriodPlan(NamedTuple):
     """plan_period 결과."""
     start: date
@@ -153,13 +274,15 @@ def plan_period(start: date | None, end: date | None, now: date | None = None,
     except PeriodError:
         pass
     available = f"현재 데이터 기간: **{first} ~ {last}** (비교 기간 데이터가 필요해 리포트는 그 이후 구간만 가능)"
+    asked = f"**{requested[0]} ~ {requested[1]}**"
     if start > end:
-        raise PeriodError(f"요청하신 기간은 아직 데이터가 없어 리포트를 만들 수 없어요.\n\n{available}{suggest}")
+        raise PeriodError(f"요청하신 기간({asked})은 아직 데이터가 없어 리포트를 만들 수 없어요.\n\n{available}{suggest}")
     compare = compare_of((start, end), compare_basis)
     if compare[0] < first:
         what = (f"전년 동기({compare[0]} ~ {compare[1]})" if compare_basis == "yoy"
                 else f"비교할 직전 기간({compare[0]} ~ {compare[1]})")
-        raise PeriodError(f"요청하신 기간(**{start} ~ {end}**)은 {what} 데이터가 없어 리포트를 만들 수 없어요.\n\n"
+        cut = f" 중 데이터가 있는 {start} ~ {end}" if (start, end) != requested else ""
+        raise PeriodError(f"요청하신 기간({asked}){cut}은 {what} 데이터가 없어 리포트를 만들 수 없어요.\n\n"
                           f"{available}{suggest}")
     length = (end - start).days + 1
     mode = report_mode((start, end))
