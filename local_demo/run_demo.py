@@ -40,6 +40,8 @@ from pipeline.trace import log, log_exception  # noqa: E402
 
 OUT = Path(__file__).resolve().parent / "outputs"
 DEMO_MODEL = "gemini-3.5-flash-lite"  # 고정 (-latest 별칭은 과부하 모델로 연결될 수 있어 사용 안 함)
+# 예비 모델: 기본 모델이 재시도(DEMO_LLM_RETRIES)까지 모두 실패하고 그 오류가 503 일 때만 전환. 비우면 사용 안 함.
+DEMO_FALLBACK_MODEL = os.getenv("DEMO_FALLBACK_MODEL", "gemini-3-flash-preview")
 # 검증 단계 사고(thinking) 축소 — 검증은 짧은 구조화 응답만 내면 되므로 낮게.
 # Gemini 3+ 는 thinking_level 만 적용되고 thinking_budget 은 무시된다(둘 다 주면 경고).
 # 그래서 budget 은 level 을 비웠을 때(DEMO_VERIFY_THINKING_LEVEL=)만 적용한다.
@@ -65,9 +67,14 @@ def get_demo_llm(label: str = "LLM", **kwargs):
     from langchain_google_genai import ChatGoogleGenerativeAI
     if trace.MAX_TOKENS:
         kwargs.setdefault("max_output_tokens", trace.MAX_TOKENS)
-    llm = ChatGoogleGenerativeAI(model=DEMO_MODEL, api_key=os.environ["GEMINI_API_KEY"],
-                                 timeout=trace.LLM_TIMEOUT, max_retries=1, **kwargs)
-    return trace.TracedLLM(llm, label)
+
+    def make(model: str):
+        return ChatGoogleGenerativeAI(model=model, api_key=os.environ["GEMINI_API_KEY"],
+                                      timeout=trace.LLM_TIMEOUT, max_retries=1, **kwargs)
+
+    use_fallback = DEMO_FALLBACK_MODEL and DEMO_FALLBACK_MODEL != DEMO_MODEL
+    fallback = (make(DEMO_FALLBACK_MODEL), DEMO_FALLBACK_MODEL) if use_fallback else None
+    return trace.TracedLLM(make(DEMO_MODEL), label, fallback=fallback)
 
 
 def verify_thinking() -> dict:
@@ -122,10 +129,12 @@ def source_appendix() -> str:
 
 def verification_status(history: list[dict]) -> str:
     last = history[-1] if history else {}
-    if last.get("route") == "pass":
-        return "검증 통과"
-    return (f"반복 한도({MAX_REVISIONS}회) 도달 — 미해결 피드백 {len(last.get('feedback', []))}건, "
-            "5_verification.json 참고")
+    status = ("검증 통과" if last.get("route") == "pass" else
+              f"⚠ 운영자 검토 필요 — 검증 {MAX_REVISIONS}회 반복에도 미통과, 미해결 피드백 "
+              f"{len(last.get('feedback', []))}건 (리포트 상단·5_verification.json 참고)")
+    if trace.fallback_events:
+        status += f" / ⚠ 예비 모델 사용 {len(trace.fallback_events)}회 ({DEMO_FALLBACK_MODEL})"
+    return status
 
 
 def build_demo_graph(history: list[dict]):
@@ -220,6 +229,14 @@ def build_demo_graph(history: list[dict]):
         history.append({"round": result["revision_count"], **v})
         return result
 
+    def human_review(state):
+        out = verifier.human_review(state)
+        log(f"[운영자 검토] 검증 {state.get('revision_count', 0)}회 반복에도 미통과 → 운영자에게 넘김 "
+            f"(미해결 항목 {len(out['review_reasons'])}건)")
+        for r in out["review_reasons"]:
+            log(f"[운영자 검토]   - {r}")
+        return out
+
     def finalize(state):
         log("[최종] finalize 시작")
         out = verifier.finalize(state)
@@ -233,6 +250,7 @@ def build_demo_graph(history: list[dict]):
     g.add_node("collect_external", collect_external_node)
     g.add_node("analyze", analyze)
     g.add_node("verify", verify)
+    g.add_node("human_review", human_review)
     g.add_node("finalize", finalize)
     add_report_edges(g)  # 팀 그래프와 같은 연결 (need_data → 필요한 수집 노드만)
     return g.compile()
@@ -280,7 +298,8 @@ def run_report(request: str, on_progress: Callable[[str], None] = print) -> dict
     진행 메시지는 on_progress 로 전달한다. 그래프 노드는 LangGraph 작업 스레드에서 돌지만
     on_progress 는 이 함수를 호출한 스레드에서만 불린다 (Streamlit 화면 출력용).
 
-    반환: report(최종 마크다운, 첫 줄은 검증 상태 주석), status, completed, analysis, history, path
+    반환: report(최종 마크다운, 첫 줄은 검증 상태 주석), status, completed, analysis, history, path,
+          needs_review(운영자 검토 필요), review_reasons(미해결 항목), fallback_events(예비 모델 전환 기록)
     """
     OUT.mkdir(exist_ok=True)
     trace.setup(OUT)
@@ -288,9 +307,11 @@ def run_report(request: str, on_progress: Callable[[str], None] = print) -> dict
         f.unlink()
 
     history: list[dict] = []
+    trace.fallback_events.clear()
     graph = build_demo_graph(history)
-    on_progress(f"요청: {request} / 모델: {DEMO_MODEL}")
-    log(f"[실행] 요청={request!r}, 모델={DEMO_MODEL}, 외부 데이터={'없음(재현)' if EMPTY_EXTERNAL else 'CSV'}")
+    on_progress(f"요청: {request} / 모델: {DEMO_MODEL} (예비: {DEMO_FALLBACK_MODEL or '없음'})")
+    log(f"[실행] 요청={request!r}, 모델={DEMO_MODEL}, 예비 모델={DEMO_FALLBACK_MODEL or '없음'}, "
+        f"외부 데이터={'없음(재현)' if EMPTY_EXTERNAL else 'CSV'}")
 
     state: dict = {}
     rounds = 0
@@ -316,6 +337,9 @@ def run_report(request: str, on_progress: Callable[[str], None] = print) -> dict
                     v = update["verification"]
                     on_progress(f"[검증] {update['revision_count']}회차 → route={v['route']} "
                                 f"(피드백 {len(v['feedback'])}건)")
+                elif node == "human_review":
+                    on_progress(f"[운영자 검토] 재작성 한도까지 검증 미통과 → 운영자에게 넘김 "
+                                f"(미해결 {len(update.get('review_reasons', []))}건)")
                 elif node == "finalize":
                     on_progress("[완료] 최종 리포트 작성")
     except Exception as e:
@@ -346,7 +370,10 @@ def run_report(request: str, on_progress: Callable[[str], None] = print) -> dict
         raise
     log(f"[최종] 최종본 저장 완료 — {status}")
     return {"report": report, "status": status, "completed": completed,
-            "analysis": state.get("analysis", {}), "history": history, "path": path}
+            "analysis": state.get("analysis", {}), "history": history, "path": path,
+            "needs_review": bool(state.get("needs_human_review")),
+            "review_reasons": state.get("review_reasons", []),
+            "fallback_events": list(trace.fallback_events)}
 
 
 def main():

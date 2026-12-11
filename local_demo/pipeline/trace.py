@@ -19,6 +19,7 @@ SDK 내부 재시도는 끄고(max_retries=1) 여기서 직접 재시도해 횟�
   DEMO_LLM_TIMEOUT   호출 1회 타임아웃 초 (기본 180)
   DEMO_LLM_RETRIES   최대 시도 횟수 (기본 3)
   DEMO_MAX_TOKENS    max_output_tokens (기본: 미설정 = 모델 기본값)
+기본 모델이 최대 시도 횟수만큼 모두 실패하고 마지막 오류가 503 일 때만 예비 모델로 전환한다 (run_demo.py 의 DEMO_FALLBACK_MODEL).
 """
 import logging
 import os
@@ -30,6 +31,8 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.runnables import Runnable
+
+from src.config import is_503  # 503 판별은 팀 코드와 같은 기준 사용
 
 LOG = logging.getLogger("demo.trace")
 LLM_TIMEOUT = float(os.getenv("DEMO_LLM_TIMEOUT", "180"))
@@ -101,15 +104,19 @@ def _response_info(msg: Any) -> str:
             f"output_tokens={usage.get('output_tokens', '?')}, 응답 길이={length:,}자{warn}")
 
 
+fallback_events: list[str] = []  # 이번 실행에서 예비 모델로 전환된 호출 (운영자 플래그용, run_report 가 초기화)
+
+
 class TracedLLM(Runnable):
     """ChatGoogleGenerativeAI 를 감싸 호출마다 로그를 남긴다.
-    `PROMPT | llm` 체인과 `llm.with_structured_output(Schema)` 둘 다 지원."""
+    `PROMPT | llm` 체인과 `llm.with_structured_output(Schema)` 둘 다 지원.
+    fallback=(예비 LLM, 모델명) 을 주면 기본 모델이 LLM_RETRIES 번 모두 실패하고 그 오류가 503 일 때만 예비 모델로 전환한다."""
 
-    def __init__(self, llm, label: str, schema=None):
-        self.llm, self.label, self.schema = llm, label, schema
+    def __init__(self, llm, label: str, schema=None, fallback: tuple[Any, str] | None = None):
+        self.llm, self.label, self.schema, self.fallback = llm, label, schema, fallback
 
     def with_structured_output(self, schema, **_):
-        return TracedLLM(self.llm, self.label, schema)
+        return TracedLLM(self.llm, self.label, schema, self.fallback)
 
     def _thinking(self) -> str:
         level = getattr(self.llm, "reasoning_effort", None)  # thinking_level 의 내부 필드명
@@ -129,8 +136,22 @@ class TracedLLM(Runnable):
         text = _as_text(input)
         log(f"[LLM:{self.label}] 요청 준비 — 요청 길이 {len(text):,}자, {self._count_tokens(text)}, "
             f"max_tokens={MAX_TOKENS or '모델 기본값'}, {self._thinking()}, structured={self.schema.__name__ if self.schema else 'X'}")
-        runner = (self.llm.with_structured_output(self.schema, include_raw=True)
-                  if self.schema else self.llm)
+        try:
+            return self._invoke_with_retries(self.llm, input, config)
+        except Exception as e:
+            if not self.fallback:
+                raise
+            if not is_503(e):  # 503 이 아닌 오류(인증·잘못된 요청·429·타임아웃·파싱 실패 등)는 예비 모델로 넘기지 않음
+                log(f"[LLM:{self.label}] 기본 모델 실패 — 503 이 아니므로 예비 모델 전환 안 함")
+                raise
+            fb_llm, fb_model = self.fallback
+            log(f"[LLM:{self.label}] 기본 모델 503({describe_error(e)[:120]}) → 예비 모델 {fb_model} 로 전환")
+            fallback_events.append(f"{self.label} → {fb_model}")
+            return self._invoke_with_retries(fb_llm, input, config)
+
+    def _invoke_with_retries(self, llm, input, config):
+        runner = (llm.with_structured_output(self.schema, include_raw=True)
+                  if self.schema else llm)
         last_error: BaseException | None = None
         for attempt in range(1, LLM_RETRIES + 1):
             start = time.perf_counter()

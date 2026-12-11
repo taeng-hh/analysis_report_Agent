@@ -5,7 +5,8 @@
   1) Tool 사전 검사: 개인정보 패턴을 정규식으로 검출 (knowledge/verification_checklist.md [VC-05])
   2) RAG 조회: 검증 영역별로 기준 문서(VC + 인용된 BL 섹션)를 찾아 LLM 에 전달
   3) LLM 검증: 기준에 따라 route / feedback 결정 ([VC-06] 우선순위, [VC-07] 피드백 형식)
-- finalize: 최종 리포트 생성
+- human_review: 재작성 한도(MAX_REVISIONS)까지 통과 못 하면 미해결 항목을 정리해 운영자에게 넘김
+- finalize: 최종 리포트 생성 (운영자 검토 필요 시 맨 위에 안내 표시)
 """
 import json
 import re
@@ -194,7 +195,27 @@ def verify(state: ReportState) -> dict:
     return {"verification": result, "data_requests": result["missing_data"], "revision_count": revision_count}
 
 
+def human_review(state: ReportState) -> dict:
+    """반려 후 재작성을 MAX_REVISIONS 번 해도 통과 못 한 초안 → 운영자에게 넘길 미해결 항목 정리."""
+    v = state.get("verification", {})
+    reasons = list(v.get("feedback", []))
+    for r in v.get("missing_data", []):
+        reasons.append(f"[데이터 부족] [{r.get('source')}] {r.get('item')} — {r.get('reason', '')}")
+    return {"needs_human_review": True,
+            "review_reasons": reasons or ["검증 미통과 (세부 피드백 없음)"]}
+
+
+def review_notice(state: ReportState) -> str:
+    """운영자 검토가 필요할 때 리포트 맨 위에 붙일 안내 (필요 없으면 빈 문자열)."""
+    if not state.get("needs_human_review"):
+        return ""
+    items = "\n".join(f"> - {r}" for r in state.get("review_reasons", []))
+    return (f"> ⚠️ **운영자 검토 필요** — 검증을 {state.get('revision_count', 0)}회 반복했지만 통과하지 못했습니다. "
+            "아래 미해결 항목을 확인한 뒤 배포 여부를 결정하세요.\n>\n"
+            f"{items}\n\n")
+
+
 def finalize(state: ReportState) -> dict:
     # TODO: 최종 포맷 정리, 파일 저장(outputs/), 사람 승인(interrupt) 등
-    # TODO: 반복 한도로 강제 pass 된 경우 [VC-06] 규칙대로 위반 문장 삭제 + 주의사항에 '검증 미완료 항목' 기재
-    return {"final_report": state.get("draft", "")}
+    # TODO: 운영자 검토 필요 시 [VC-06] 규칙대로 위반 문장 삭제 + 주의사항에 '검증 미완료 항목' 기재
+    return {"final_report": review_notice(state) + state.get("draft", "")}

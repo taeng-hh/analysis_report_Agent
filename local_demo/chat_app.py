@@ -10,6 +10,7 @@
 - followup : "매출이 왜 올랐어?" → 생성된 리포트·분석 결과(JSON)만 근거로 답변
              (리포트가 아직 없으면 LLM 없이 계산한 분석 결과로 답변)
 - chat     : 인사·일상 대화·일반 질문 → 자유롭게 답변 (서비스 수치는 지어내지 않음)
+- 생성된 리포트는 리포트 아래와 사이드바의 버튼으로 MD·PDF 파일 다운로드
 """
 import json
 import re
@@ -25,6 +26,7 @@ from pydantic import BaseModel, Field
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_demo  # noqa: E402  (프로젝트 루트로 이동, .env 로드, sys.path 설정)
 from pipeline.collectors import COMPARE, PERIOD  # noqa: E402
+from pipeline.export import markdown_to_pdf  # noqa: E402
 
 HISTORY_TURNS = 8  # LLM 에 넘길 최근 대화 수
 
@@ -151,6 +153,28 @@ def period_problem(intent: Intent) -> str | None:
             "리포트만 만들 수 있습니다. 이 기간으로 만들어 드릴까요?")
 
 
+def report_files(raw: str) -> dict:
+    """다운로드용 파일: md(원문 그대로) + pdf(변환 실패 시 오류 문구)."""
+    base = f"report_{PERIOD[0]}_{PERIOD[1]}"
+    files = {"md": raw, "pdf": None, "pdf_error": None, "name": base}
+    try:
+        files["pdf"] = markdown_to_pdf(raw)
+    except Exception as e:  # noqa: BLE001 — PDF 만 실패해도 MD 다운로드는 가능하게
+        files["pdf_error"] = f"{type(e).__name__}: {e}"
+    return files
+
+
+def download_buttons(files: dict, key: str) -> None:
+    col_md, col_pdf = st.columns(2)
+    col_md.download_button("📄 MD 다운로드", data=files["md"].encode("utf-8"), file_name=f"{files['name']}.md",
+                           mime="text/markdown", key=f"md_{key}", width="stretch")
+    if files["pdf"]:
+        col_pdf.download_button("📕 PDF 다운로드", data=files["pdf"], file_name=f"{files['name']}.pdf",
+                                mime="application/pdf", key=f"pdf_{key}", width="stretch")
+    else:
+        col_pdf.warning(f"PDF 변환 실패 — {files['pdf_error']}")
+
+
 def strip_status(report: str) -> str:
     """첫 줄의 <!-- 검증 상태 --> 주석 제거 (화면 표시용)."""
     return re.sub(r"^\s*<!--.*?-->\s*", "", report, count=1, flags=re.S)
@@ -172,10 +196,16 @@ def handle_report(intent: Intent) -> dict:
 
     body = strip_status(result["report"])
     st.caption(f"검증 상태: {result['status']}")
+    if result.get("needs_review"):
+        st.warning("운영자 검토 필요 — 재작성 한도까지 검증을 통과하지 못했습니다. 리포트 상단의 미해결 항목을 확인한 뒤 배포하세요.")
+    if result.get("fallback_events"):
+        st.info(f"예비 모델로 전환된 호출 {len(result['fallback_events'])}건: {', '.join(result['fallback_events'])}")
     st.markdown(body)
+    with st.spinner("다운로드 파일(MD·PDF) 준비 중…"):
+        files = report_files(result["report"])
     st.session_state.report = {"text": body, "raw": result["report"], "status": result["status"],
-                               "analysis": result["analysis"]}
-    return {"role": "assistant", "content": body, "kind": "report", "status": result["status"]}
+                               "analysis": result["analysis"], "files": files}
+    return {"role": "assistant", "content": body, "kind": "report", "status": result["status"], "files": files}
 
 
 def handle_followup() -> dict:
@@ -195,11 +225,13 @@ def handle_chat() -> dict:
     return {"role": "assistant", "content": text}
 
 
-def render(message: dict) -> None:
+def render(message: dict, key: str = "") -> None:
     with st.chat_message(message["role"]):
         if message.get("kind") == "report":
             st.caption(f"검증 상태: {message['status']}")
         st.markdown(message["content"])
+        if message.get("files") and key:
+            download_buttons(message["files"], key=f"msg{key}")  # 리포트마다 자기 파일 다운로드
 
 
 # ── 화면 ────────────────────────────────────────────────────────────────────
@@ -215,8 +247,8 @@ with st.sidebar:
     st.subheader("리포트")
     if st.session_state.report:
         st.write(f"검증 상태: {st.session_state.report['status']}")
-        st.download_button("report.md 다운로드", data=st.session_state.report["raw"],
-                           file_name="report.md", mime="text/markdown")
+        st.caption("가장 최근 리포트")
+        download_buttons(st.session_state.report["files"], key="sidebar")
         st.caption("중간 산출물: local_demo/outputs/")
     else:
         st.write("아직 생성된 리포트가 없습니다.")
@@ -224,8 +256,8 @@ with st.sidebar:
         st.session_state.clear()
         st.rerun()
 
-for m in st.session_state.messages:
-    render(m)
+for i, m in enumerate(st.session_state.messages):
+    render(m, key=str(i))
 
 if prompt := st.chat_input("메시지를 입력하세요"):
     st.session_state.messages.append({"role": "user", "content": prompt})
@@ -244,4 +276,4 @@ if prompt := st.chat_input("메시지를 입력하세요"):
             st.error(reply["content"])
     st.session_state.messages.append(reply)
     if reply.get("kind") == "report":
-        st.rerun()  # 사이드바 다운로드 버튼 갱신
+        st.rerun()  # 리포트 아래·사이드바 다운로드 버튼 표시

@@ -1,32 +1,36 @@
 """LangGraph 워크플로우 정의.
 
          ┌→ collect_internal ─┐
-START ───┤                    ├→ analyze → verify ─┬─ pass ──────→ finalize → END
-         └→ collect_external ─┘      ↑             ├─ revise ────→ analyze
-                  ↑                  │             └─ need_data ─→ 필요한 수집 노드만 (내부·외부·둘 다)
+START ───┤                    ├→ analyze → verify ─┬─ pass ─────────→ finalize → END
+         └→ collect_external ─┘      ↑             ├─ revise ───────→ analyze (반려 사유를 피드백으로 넘겨 재작성)
+                  ↑                  │             ├─ need_data ────→ 필요한 수집 노드만 (내부·외부·둘 다)
+                  │                  │             └─ human_review ─→ human_review → finalize (운영자 검토 필요 표시)
                   └──────────────────┴──────────────────────────────┘
 
 need_data 일 때 검증 결과의 missing_data(source=internal/external)로 다시 돌릴 수집 노드를 고른다.
 source 가 비어 있으면 둘 다 다시 수집한다. 수집이 끝나면 analyze 로 돌아간다.
+검증을 MAX_REVISIONS 번 해도 통과하지 못하면 human_review 로 보내 운영자에게 넘긴다.
 """
 from langgraph.graph import END, START, StateGraph
 
 from src.agents.analyzer import analyze
 # demo_test 브랜치: 데이터 수집 Agent 대신 로컬 CSV 수집 노드 사용 (local_demo/pipeline/collectors.py)
 from local_demo.pipeline.collectors import collect_external, collect_internal
-from src.agents.verifier import finalize, verify
+from src.agents.verifier import finalize, human_review, verify
 from src.config import MAX_REVISIONS
 from src.state import ReportState
 
 COLLECTORS = {"internal": "collect_internal", "external": "collect_external"}
-ROUTE_MAP = {"pass": "finalize", "revise": "analyze",
+ROUTE_MAP = {"pass": "finalize", "revise": "analyze", "human_review": "human_review",
              "collect_internal": "collect_internal", "collect_external": "collect_external"}
 
 
 def route_after_verify(state: ReportState) -> str | list[str]:
-    if state.get("revision_count", 0) >= MAX_REVISIONS:
-        return "pass"  # 반복 한도 도달 시 현재 초안으로 종료
     route = state["verification"]["route"]
+    if route == "pass":
+        return "pass"
+    if state.get("revision_count", 0) >= MAX_REVISIONS:
+        return "human_review"  # 반복 한도까지 재작성해도 통과 못 함 → 운영자에게 넘김
     if route != "need_data":
         return route
     # need_data: 요청된 데이터 종류의 수집 노드만 (여러 개면 병렬 실행)
@@ -48,6 +52,7 @@ def add_report_edges(g: StateGraph) -> None:
     # 2단계 → 3단계
     g.add_edge("analyze", "verify")
     g.add_conditional_edges("verify", route_after_verify, ROUTE_MAP)
+    g.add_edge("human_review", "finalize")
     g.add_edge("finalize", END)
 
 
@@ -58,6 +63,7 @@ def build_graph():
     g.add_node("collect_external", collect_external)
     g.add_node("analyze", analyze)
     g.add_node("verify", verify)
+    g.add_node("human_review", human_review)
     g.add_node("finalize", finalize)
     add_report_edges(g)
 

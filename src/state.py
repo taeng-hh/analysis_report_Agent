@@ -54,4 +54,7 @@ class ReportState(TypedDict, total=False):
     # 내부·외부 수집이 병렬로 쓰므로 리스트를 이어 붙이는 reducer 사용. 검증은 이를 보고 같은 요청 반복을 막는다.
     request_log: Annotated[list[dict], operator.add]
     revision_count: int
+    # 반려 후 재작성을 MAX_REVISIONS 번 해도 통과 못 하면 운영자에게 넘김 (human_review 노드가 채움)
+    needs_human_review: bool
+    review_reasons: list[str]         # 운영자가 확인할 미해결 항목 (마지막 검증 피드백 등)
     final_report: str
