@@ -4,19 +4,27 @@
 - collect_external: 외부 트렌드 CSV → 출처 없는 행·리포트 기간 이후 게시 자료 제외, 신선도·등급 표시 후 반환
 
 리포트 기간: state 의 period_start / period_end (YYYY-MM-DD). 없으면 DEFAULT_PERIOD.
-비교 기간은 리포트 기간 바로 앞의 같은 길이 기간으로 자동 계산한다 (예: 12/07~12/13 → 11/30~12/06).
-사용자 요청("이번주", "지난주")을 기간으로 바꾸는 규칙은 plan_period() 참고.
+비교 기간: state 의 compare_basis — previous(기본, 직전 같은 길이 기간) / yoy(전년 동기).
+리포트 모드: 기간이 LONG_MIN_DAYS 이상이면 long(장기) — 주별·월별 구간 추이(trend)를 함께 집계한다 ([BL-14]).
+사용자 요청("이번주", "지난주", "12월 한 달")을 기간으로 바꾸는 규칙은 plan_period() 참고.
 """
 import os
 from datetime import date, timedelta
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 import pandas as pd
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 DEFAULT_PERIOD = (date(2026, 11, 30), date(2026, 12, 6))  # 기간 미지정 시 (CLI 기본값)
 MIN_CELL = 5  # [VC-05-3] 최소 집계 인원
+# 장기 리포트 모드 ([BL-14] — ⚠️ 예시값, 팀 확정 필요)
+LONG_MIN_DAYS = 14            # 기간이 이 일수 이상이면 장기 모드
+WEEKLY_BUCKET_MAX_DAYS = 56   # 장기 모드에서 이 일수(8주) 이하면 주별 구간, 넘으면 월별 구간
+PARTIAL_BUCKET_RATIO = 0.7    # 구간 일수가 기준 일수(주 7일·해당 월 일수)의 이 비율 미만이면 '부분 구간'
+CONFIRM_RATIO = 0.5           # 잘린 기간이 요청 기간의 이 비율 미만이면 바로 만들지 않고 확인받기
+COMPARE_BASIS_LABEL = {"previous": "직전 같은 길이 기간", "yoy": "전년 동기"}
 
 
 # ── 리포트 기간 ──────────────────────────────────────────────────────────────
@@ -37,18 +45,55 @@ def data_range() -> tuple[date, date]:
     return date.fromisoformat(days.min()), date.fromisoformat(days.max())
 
 
-def compare_of(period: tuple[date, date]) -> tuple[date, date]:
-    """비교 기간 = 리포트 기간 바로 앞의 같은 길이 기간."""
+def _minus_year(d: date) -> date:
+    try:
+        return d.replace(year=d.year - 1)
+    except ValueError:  # 2/29 → 전년 2/28
+        return d.replace(year=d.year - 1, day=28)
+
+
+def compare_of(period: tuple[date, date], basis: str = "previous") -> tuple[date, date]:
+    """비교 기간. previous = 리포트 기간 바로 앞의 같은 길이 기간, yoy = 전년 동기."""
+    if basis == "yoy":
+        return _minus_year(period[0]), _minus_year(period[1])
     length = (period[1] - period[0]).days + 1
     end = period[0] - timedelta(days=1)
     return end - timedelta(days=length - 1), end
 
 
 def resolve_period(state) -> tuple[tuple[date, date], tuple[date, date]]:
-    """state 의 리포트 기간과 비교 기간."""
+    """state 의 리포트 기간과 비교 기간 (비교 기준은 state 의 compare_basis, 기본 previous)."""
     start, end = state.get("period_start"), state.get("period_end")
     period = (date.fromisoformat(start), date.fromisoformat(end)) if start and end else DEFAULT_PERIOD
-    return period, compare_of(period)
+    return period, compare_of(period, state.get("compare_basis") or "previous")
+
+
+def report_mode(period: tuple[date, date]) -> str:
+    """기간 길이로 리포트 모드 결정: LONG_MIN_DAYS 이상이면 long(장기), 아니면 weekly(주간)."""
+    return "long" if (period[1] - period[0]).days + 1 >= LONG_MIN_DAYS else "weekly"
+
+
+def buckets_of(period: tuple[date, date]) -> tuple[str | None, list[tuple[str, date, date, int]]]:
+    """장기 모드의 구간 나누기 → (단위, [(이름, 시작, 끝, 기준 일수)]). 주간 모드면 (None, []).
+    WEEKLY_BUCKET_MAX_DAYS 이하면 시작일부터 7일씩(주별), 넘으면 달력 월별. 기준 일수는 '부분 구간' 판단용."""
+    if report_mode(period) != "long":
+        return None, []
+    start, end = period
+    out = []
+    if (end - start).days + 1 <= WEEKLY_BUCKET_MAX_DAYS:
+        s, i = start, 1
+        while s <= end:
+            e = min(s + timedelta(days=6), end)
+            out.append((f"{i}주차 ({s:%m/%d}~{e:%m/%d})", s, e, 7))
+            s, i = e + timedelta(days=1), i + 1
+        return "주", out
+    s = start
+    while s <= end:
+        nxt = date(s.year + (s.month == 12), s.month % 12 + 1, 1)
+        e = min(nxt - timedelta(days=1), end)
+        out.append((f"{s.year}년 {s.month}월", s, e, (nxt - date(s.year, s.month, 1)).days))
+        s = e + timedelta(days=1)
+    return "월", out
 
 
 def latest_full_week() -> tuple[date, date]:
@@ -61,13 +106,27 @@ def latest_full_week() -> tuple[date, date]:
     return start, end
 
 
-def plan_period(start: date | None, end: date | None, now: date | None = None) -> tuple[date, date, list[str]]:
-    """요청 기간 → 실제 리포트 기간 (시작, 끝, 안내 문구 목록). 만들 수 없으면 PeriodError.
+class PeriodPlan(NamedTuple):
+    """plan_period 결과."""
+    start: date
+    end: date
+    notes: list[str]                 # 사용자에게 보여 줄 안내 (잘림·모드 등)
+    mode: str                        # weekly / long
+    compare_basis: str               # previous / yoy
+    compare: tuple[date, date]
+    confirm: str | None              # 확인이 필요하면 물어볼 문구 (None 이면 바로 진행)
+
+
+def plan_period(start: date | None, end: date | None, now: date | None = None,
+                compare_basis: str = "previous", confirmed: bool = False) -> PeriodPlan:
+    """요청 기간 → 실제 리포트 기간. 만들 수 없으면 PeriodError.
 
     - 기간을 말하지 않았으면: 오늘 기준 지난주(월~일, 다 끝난 가장 최근 주)
     - 오늘 이후 날짜는 오늘까지로 자름 (예: 이번주 = 이번 주 월요일 ~ 오늘)
     - 데이터 마지막 날 이후는 데이터 마지막 날까지로 자름
-    - 비교 기간(같은 길이 직전 기간)의 데이터도 있어야 함
+    - 비교 기간(compare_basis: 직전 같은 길이 / 전년 동기)의 데이터도 있어야 함
+    - 잘린 기간이 요청의 CONFIRM_RATIO 미만이면 confirm 에 확인 문구 (confirmed=True 면 생략)
+    - 기간이 LONG_MIN_DAYS 이상이면 장기 모드 (구간별 추이 포함)
     """
     now = now or today()
     first, last = data_range()
@@ -79,6 +138,7 @@ def plan_period(start: date | None, end: date | None, now: date | None = None) -
     start, end = start or end, end or start
     if start > end:
         start, end = end, start
+    requested = (start, end)
     if end > now:
         end = now
         notes.append(f"오늘({now}) 이후는 아직 데이터가 없어 오늘까지로 집계합니다.")
@@ -95,13 +155,28 @@ def plan_period(start: date | None, end: date | None, now: date | None = None) -
     available = f"현재 데이터 기간: **{first} ~ {last}** (비교 기간 데이터가 필요해 리포트는 그 이후 구간만 가능)"
     if start > end:
         raise PeriodError(f"요청하신 기간은 아직 데이터가 없어 리포트를 만들 수 없어요.\n\n{available}{suggest}")
-    if compare_of((start, end))[0] < first:
-        raise PeriodError(f"요청하신 기간(**{start} ~ {end}**)은 비교할 직전 기간 데이터가 없어 리포트를 만들 수 없어요.\n\n"
+    compare = compare_of((start, end), compare_basis)
+    if compare[0] < first:
+        what = (f"전년 동기({compare[0]} ~ {compare[1]})" if compare_basis == "yoy"
+                else f"비교할 직전 기간({compare[0]} ~ {compare[1]})")
+        raise PeriodError(f"요청하신 기간(**{start} ~ {end}**)은 {what} 데이터가 없어 리포트를 만들 수 없어요.\n\n"
                           f"{available}{suggest}")
     length = (end - start).days + 1
-    if length != 7:
+    mode = report_mode((start, end))
+    if mode == "long":
+        unit, buckets = buckets_of((start, end))
+        notes.append(f"{length}일 기간이라 장기 리포트로 작성합니다 ({unit}별 추이 {len(buckets)}구간 포함).")
+    elif length != 7:
         notes.append(f"집계 기간이 {length}일이라 비교 기간도 직전 {length}일로 맞춥니다 (판정 기준은 주간 기준).")
-    return start, end, notes
+    if compare_basis == "yoy":
+        notes.append(f"비교 기준: 전년 동기 ({compare[0]} ~ {compare[1]})")
+
+    confirm = None
+    requested_days = (requested[1] - requested[0]).days + 1
+    if not confirmed and length < requested_days * CONFIRM_RATIO:
+        confirm = (f"요청하신 기간은 **{requested[0]} ~ {requested[1]}** ({requested_days}일)인데, "
+                   f"데이터가 있는 건 **{start} ~ {end}** ({length}일)뿐이에요. 이 기간으로 만들까요?")
+    return PeriodPlan(start, end, notes, mode, compare_basis, compare, confirm)
 
 
 def _read(name: str, folder: str = "internal") -> pd.DataFrame:
@@ -134,6 +209,32 @@ def _payment_block(pay: pd.DataFrame, sessions: pd.DataFrame, period) -> dict:
     }
 
 
+def _trend_block(pay, sessions, logs, items, unit: str, buckets: list) -> dict:
+    """장기 모드 구간별 추이. 사람 수는 5명 미만 비공개([VC-05-3]), 아이템은 유료 아이템 착용 사용자 수 상위 3개."""
+    names = dict(zip(items["item_id"], items["item_name"]))
+    paid = set(items.loc[items["price_krw"].astype(int) > 0, "item_id"])
+    tags = dict(zip(items["item_id"], items["style_tags"].str.split(";")))
+    rows = []
+    for label, s, e, std_days in buckets:
+        b = _payment_block(pay, sessions, (s, e))
+        days = (e - s).days + 1
+        revenue = b["gross_revenue"] - b["refund_amount"]  # [BL-03-1] 총매출
+        w = logs[_in(logs["worn_at"], (s, e))]
+        top = (w[w["item_id"].isin(paid)].groupby("item_id")["user_id"].nunique()
+               .sort_values(ascending=False).head(3))
+        tag_cnt = w["item_id"].map(tags).explode().value_counts()
+        rows.append({
+            "구간": label, "기간": f"{s} ~ {e}", "일수": days,
+            "구간 상태": "전체" if days >= std_days * PARTIAL_BUCKET_RATIO else f"부분 구간({days}일)",
+            "총매출(원)": revenue, "일평균 매출(원)": round(revenue / days),
+            "결제 건수(건)": b["payment_count"],
+            "결제 사용자 수(명)": _count(b["paying_users"]), "활성 사용자 수(명)": _count(b["active_users"]),
+            "착용 상위 아이템": [f"{names.get(i, i)} ({_count(int(n))}명)" for i, n in top.items()],
+            "스타일 태그 상위": [t for t in tag_cnt.index if t != "기본"][:3],
+        })
+    return {"단위": unit, "구간": rows}
+
+
 def collect_internal(state) -> dict:
     PERIOD, COMPARE = resolve_period(state)
     users, items = _read("users.csv"), _read("items.csv")
@@ -147,6 +248,11 @@ def collect_internal(state) -> dict:
                        "compare": _payment_block(pay, sessions, COMPARE)}
     pkg = pay[_in(pay["paid_at"], PERIOD) & (pay.status == "완료") & (pay.product_type == "package")]
     payment_summary["package_sales"] = {"윈터 클라우드 패키지": {"count": int(len(pkg)), "revenue": int(pkg["amount"].sum())}}
+
+    # 장기 모드: 구간 나누기 + 구간별 아이템 착용 사용자 수 (구간 기준 급상승 판정용, LLM 에는 판정 결과만 전달)
+    unit, buckets = buckets_of(PERIOD)
+    wear_by_bucket = [logs[_in(logs["worn_at"], (s, e))].groupby("item_id")["user_id"].nunique().to_dict()
+                      for _, s, e, _ in buckets]
 
     # 아이템 이용
     item_rows = []
@@ -165,6 +271,8 @@ def collect_internal(state) -> dict:
             w7 = logs[(logs.item_id == it.item_id) & _in(logs["worn_at"], (rel, date.fromordinal(end)))]
             row["new_item_7day_wear_users"] = int(w7["user_id"].nunique())
             row["new_item_days_observed"] = end - rel.toordinal() + 1
+        if buckets:
+            row["wear_users_by_bucket"] = [int(b.get(it.item_id, 0)) for b in wear_by_bucket]
         item_rows.append(row)
 
     # 사용자 세그먼트 (가입 경과일·마지막 접속 경과일 — 단일 기준으로만 나눔, [VC-05-4])
@@ -218,9 +326,14 @@ def collect_internal(state) -> dict:
         style[key] = {t: int(c) for t, c in cnt.items() if t not in ("기본",)}
     total_wear = {k: int(_in(logs["worn_at"], p).sum()) for k, p in (("this", PERIOD), ("compare", COMPARE))}
 
+    basis = state.get("compare_basis") or "previous"
     internal = {
         "period": f"{PERIOD[0]} ~ {PERIOD[1]}",
         "compare_period": f"{COMPARE[0]} ~ {COMPARE[1]}",
+        "report_mode": report_mode(PERIOD),
+        "compare_basis": COMPARE_BASIS_LABEL.get(basis, basis),
+        # 장기 모드: 구간별 추이 (주간 모드면 None)
+        "trend": _trend_block(pay, sessions, logs, items, unit, buckets) if buckets else None,
         "payment_summary": payment_summary,
         "outfit_usage": {"items": item_rows, "total_wear_count": total_wear, "style_tag_wear_count": style},
         "user_segments": user_segments,
@@ -250,10 +363,12 @@ def _daily_trend(ctx) -> dict:
     PERIOD, COMPARE = ctx["period"], ctx["compare"]
     pay, sessions = ctx["pay"], ctx["sessions"]
     rows = []
-    for day in _days(COMPARE[0], PERIOD[1]):
+    # 비교 기간·이번 기간을 따로 돈다 (전년 동기 비교면 두 기간 사이가 1년 떨어져 있음)
+    days = [(d, "비교 기간") for d in _days(*COMPARE)] + [(d, "이번 기간") for d in _days(*PERIOD)]
+    for day, label in days:
         p = pay[pay["paid_at"].str[:10] == day]
         done, refund = p[p.status == "완료"], p[p.status == "환불"]
-        rows.append({"날짜": day, "구분": "이번 기간" if day >= PERIOD[0].isoformat() else "비교 기간",
+        rows.append({"날짜": day, "구분": label,
                      "총매출(원)": int(done["amount"].sum() - refund["amount"].sum()),
                      "결제 건수(건)": int(len(done)), "결제 사용자 수(명)": _count(done["user_id"].nunique()),
                      "활성 사용자 수(명)": _count(sessions[sessions["login_at"].str[:10] == day]["user_id"].nunique())})

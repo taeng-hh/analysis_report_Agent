@@ -137,14 +137,17 @@ def retrieve(query: str, k: int = 3, doc_id: str | None = None,
 
 
 def build_context(chunks: list[Chunk], with_references: bool = True,
-                  max_references: int = 8) -> str:
-    """검색된 청크(+인용된 섹션)를 프롬프트에 넣을 문자열로 만든다."""
+                  max_references: int = 8, exclude_refs: frozenset[str] = frozenset()) -> str:
+    """검색된 청크(+인용된 섹션)를 프롬프트에 넣을 문자열로 만든다.
+    exclude_refs: 인용돼도 따라 넣지 않을 섹션 ID (예: 주간 리포트 검증에 장기 리포트 전용 섹션 제외)."""
     seen: dict[str, Chunk] = {c.section_id: c for c in chunks}
     if with_references:
         for chunk in chunks:
             for ref in chunk.references():
                 if len(seen) >= len(chunks) + max_references:
                     break
+                if ref in exclude_refs:
+                    continue
                 ref_chunk = get_section(ref)
                 if ref_chunk and ref_chunk.section_id not in seen:
                     seen[ref_chunk.section_id] = ref_chunk

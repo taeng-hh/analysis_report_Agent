@@ -5,6 +5,7 @@
 
 기준 문서: knowledge/baseline.md 의 작성 기준 섹션(DRAFT_SECTIONS)을 프롬프트에 항상 넣어,
 검증 단계와 같은 기준으로 첫 초안부터 작성합니다 (형식 문제로 인한 revise 반복 감소).
+리포트 모드(state.report_mode): weekly 는 [BL-11] 주간 형식, long(기간 14일 이상)은 [BL-14] 장기 형식.
 """
 from functools import lru_cache
 
@@ -28,10 +29,23 @@ DRAFT_SECTIONS = [
 ]
 
 
-@lru_cache(maxsize=1)
-def load_guidelines() -> str:
-    """baseline.md 에서 DRAFT_SECTIONS 를 읽어 프롬프트용 문자열로 반환 (프로세스당 1회)."""
-    chunks = [c for c in (get_section(s) for s in DRAFT_SECTIONS) if c]
+# 장기 모드: 장기 형식·판정 기준(BL-14)을 맨 앞에 두고, 표기 규칙은 BL-11 을 그대로 따른다
+DRAFT_SECTIONS_LONG = ["BL-14"] + DRAFT_SECTIONS
+
+# 모드별 프롬프트 문구: 어떤 섹션이 구성 기준인지
+FORMAT_RULE = {
+    "weekly": "특히 리포트 구성·표기는 [BL-11]",
+    "long": ("이 리포트는 기간 14일 이상의 장기 리포트입니다. 리포트 구성과 판정은 [BL-14], 표기 규칙은 [BL-11]을 따르고, "
+             "분석 결과의 trend(구간 표·추이 판정)를 중심으로 구간별 흐름과 전환점을 쓰세요. "
+             "일시 급등 구간은 일시 효과로 구분하고, 건수·금액은 주 평균으로 비교하세요. 그 밖에"),
+}
+
+
+@lru_cache(maxsize=2)
+def load_guidelines(mode: str = "weekly") -> str:
+    """baseline.md 에서 모드별 작성 기준 섹션을 읽어 프롬프트용 문자열로 반환 (모드별 프로세스당 1회)."""
+    sections = DRAFT_SECTIONS_LONG if mode == "long" else DRAFT_SECTIONS
+    chunks = [c for c in (get_section(s) for s in sections) if c]
     return build_context(chunks, with_references=False)
 
 
@@ -53,7 +67,7 @@ DRAFT_PROMPT = ChatPromptTemplate.from_messages([
      "주어진 분석 결과만 근거로 운영자를 위한 마크다운 리포트를 작성하세요. "
      "숫자는 입력값을 그대로 사용하고, 외부 트렌드는 출처를 표기하세요. "
      "데이터에 없는 내용은 추측하지 마세요.\n\n"
-     "아래 [작성 기준]을 모두 지키세요. 특히 리포트 구성·표기는 [BL-11], "
+     "아래 [작성 기준]을 모두 지키세요. {format_rule}, "
      "운영 제안은 [BL-09] 4요소(근거·액션·기대 효과·우선순위)를 따르고, "
      "판단 근거에는 섹션 ID를 다세요.\n\n"
      "[작성 기준]\n{guidelines}"),
@@ -63,10 +77,12 @@ DRAFT_PROMPT = ChatPromptTemplate.from_messages([
 ])
 
 
-def write_draft(analysis: dict, request: str, feedback: list[str]) -> str:
+def write_draft(analysis: dict, request: str, feedback: list[str], mode: str = "weekly") -> str:
+    mode = mode if mode in FORMAT_RULE else "weekly"
     chain = DRAFT_PROMPT | get_llm()
     result = chain.invoke({
-        "guidelines": load_guidelines(),
+        "format_rule": FORMAT_RULE[mode],
+        "guidelines": load_guidelines(mode),
         "request": request,
         "analysis": to_prompt_json(analysis),  # 공백 제거 + 표 압축 (토큰 절감)
         "feedback": "\n".join(f"- {f}" for f in feedback) or "없음",
@@ -88,5 +104,6 @@ def feedback_for_draft(state: ReportState) -> list[str]:
 
 def analyze(state: ReportState) -> dict:
     analysis = compute_metrics(state)
-    draft = write_draft(analysis, state.get("request", ""), feedback_for_draft(state))
+    draft = write_draft(analysis, state.get("request", ""), feedback_for_draft(state),
+                        mode=state.get("report_mode", "weekly"))
     return {"analysis": analysis, "draft": draft}

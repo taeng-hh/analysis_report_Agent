@@ -80,20 +80,23 @@ AREA_QUERIES = [
     "내부 사용자 개인정보 미포함 조건 집계 최소 인원 식별자",
 ]
 ALWAYS_INCLUDE = ["VC-06", "VC-07"]  # 판정 경로 규칙, 피드백 형식
+LONG_INCLUDE = ["VC-09"]             # 장기 리포트(기간 14일 이상) 추가 검사 — 인용한 BL-14 도 함께 들어감
 
 
-def load_guidelines() -> str:
+def load_guidelines(mode: str = "weekly") -> str:
     chunks, seen = [], set()
     for query in AREA_QUERIES:
-        for chunk in retrieve(query, k=1, doc_id="VERIFY", exclude=seen):
+        for chunk in retrieve(query, k=1, doc_id="VERIFY", exclude=seen | set(LONG_INCLUDE)):
             chunks.append(chunk)
             seen.add(chunk.section_id)
-    for section_id in ALWAYS_INCLUDE:
+    for section_id in ALWAYS_INCLUDE + (LONG_INCLUDE if mode == "long" else []):
         chunk = get_section(section_id)
         if chunk and chunk.section_id not in seen:
             chunks.append(chunk)
             seen.add(chunk.section_id)
-    return build_context(chunks, with_references=True)
+    # 주간 리포트 검증에는 장기 리포트 전용 기준(VC-09, BL-14)이 인용으로 따라 들어오지 않게 한다
+    long_only = frozenset() if mode == "long" else frozenset(LONG_INCLUDE + ["BL-14"])
+    return build_context(chunks, with_references=True, exclude_refs=long_only)
 
 
 VERIFY_INSTRUCTIONS = """당신은 서비스 운영 리포트 검증자입니다.
@@ -112,6 +115,11 @@ VERIFY_INSTRUCTIONS = """당신은 서비스 운영 리포트 검증자입니다
 - [추가 수집 이력]에 '수집 불가'로 기록된 데이터는 다시 요청하지 마세요.
   대신 초안이 그 데이터가 없다는 한계를 명시하도록 revise 로 판정하세요.
 - route 가 need_data 가 아니면 missing_data 는 빈 목록으로 두세요.
+"""
+# 장기 리포트(report_mode=long)일 때 VERIFY_INSTRUCTIONS 뒤에 붙는 규칙
+LONG_INSTRUCTIONS = """- 이 리포트는 기간 14일 이상의 장기 리포트입니다. [VC-09] 항목을 함께 검사하고,
+  섹션 순서는 [VC-04-2] 대신 [VC-09-5]([BL-14] 장기 형식)로 검사하세요.
+  구간 수치·추이 판정의 원본은 [분석 결과]의 trend 입니다.
 """
 
 
@@ -164,9 +172,11 @@ def verify(state: ReportState) -> dict:
     # 토큰 절감: 초안에 언급된 표 행만 + 표 압축 + 공백 제거 (src/prompt_format.py)
     selected, note = select_for_verify(analysis, draft)
     request_log = state.get("request_log", [])
+    mode = state.get("report_mode", "weekly")
+    instructions = VERIFY_INSTRUCTIONS + (LONG_INSTRUCTIONS if mode == "long" else "")
     llm = get_llm().with_structured_output(VerificationOutput)
     result = llm.invoke(
-        f"{VERIFY_INSTRUCTIONS}\n\n[검증 가이드라인]\n{load_guidelines()}\n\n"
+        f"{instructions}\n\n[검증 가이드라인]\n{load_guidelines(mode)}\n\n"
         f"[요청]\n{state.get('request', '')}\n\n"
         f"[분석 결과] ({note})\n{to_prompt_json(selected)}\n\n"
         f"[추가 수집 이력]\n{_format_request_log(request_log)}\n\n"

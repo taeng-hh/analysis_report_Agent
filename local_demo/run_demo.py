@@ -6,7 +6,8 @@
     .venv\\Scripts\\python.exe local_demo\\run_demo.py --no-external   # 외부 데이터 없음 상황 재현 (진단용)
     .venv\\Scripts\\python.exe local_demo\\run_demo.py --need-data-test  # need_data 추가 수집 경로 시험
     .venv\\Scripts\\python.exe local_demo\\run_demo.py --start=2026-11-30 --end=2026-12-06  # 리포트 기간 지정
-        (기간을 안 주면 DEFAULT_PERIOD. 비교 기간은 직전 같은 길이 기간으로 자동 계산)
+        (기간을 안 주면 DEFAULT_PERIOD. 비교 기간은 직전 같은 길이 기간으로 자동 계산,
+         --compare=yoy 면 전년 동기. 기간이 14일 이상이면 장기 리포트 — 구간별 추이 포함)
     챗봇(웹)으로 실행하려면 local_demo/chat_app.py 참고 — 같은 run_report() 를 사용한다.
 
 결과: local_demo/outputs/
@@ -36,8 +37,9 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(ROOT / ".env")
 
 from pipeline import trace  # noqa: E402
-from pipeline.collectors import (DATA, DEFAULT_PERIOD, PeriodError, collect_external,  # noqa: E402
-                                 collect_internal, compare_of, plan_period, published_by)
+from pipeline.collectors import (COMPARE_BASIS_LABEL, DATA, DEFAULT_PERIOD, PeriodError,  # noqa: E402
+                                 buckets_of, collect_external, collect_internal, compare_of, plan_period,
+                                 published_by, report_mode)
 from pipeline.metrics import compute_metrics  # noqa: E402
 from pipeline.trace import log, log_exception  # noqa: E402
 
@@ -199,7 +201,8 @@ def build_demo_graph(history: list[dict]):
         log(f"[분석] 초안 작성 LLM 호출 — 반영할 피드백 {len(feedback)}건 "
             f"(추가 수집 이력 {len(state.get('request_log', []))}건 포함)")
         try:
-            draft = as_text(analyzer.write_draft(analysis, state.get("request", ""), feedback))
+            draft = as_text(analyzer.write_draft(analysis, state.get("request", ""), feedback,
+                                                 mode=state.get("report_mode", "weekly")))
         except Exception as e:
             log_exception("초안 LLM 호출(write_draft)", e)
             raise
@@ -301,21 +304,27 @@ def force_need_data(result: dict) -> dict:
     return {**result, "verification": v, "data_requests": reqs}
 
 
-def run_report(request: str, on_progress: Callable[[str], None] = print, period=None) -> dict:
+def run_report(request: str, on_progress: Callable[[str], None] = print, period=None,
+               compare_basis: str = "previous") -> dict:
     """리포트 1건 생성 (CLI·챗봇 공용).
 
     period: (시작일, 종료일) date 튜플 — plan_period() 로 확인한 값. 없으면 DEFAULT_PERIOD.
-    비교 기간은 수집 단계에서 직전 같은 길이 기간으로 자동 계산된다.
+    compare_basis: previous(직전 같은 길이 기간, 기본) / yoy(전년 동기). 비교 기간은 수집 단계에서 계산된다.
+    기간이 14일 이상이면 장기 리포트 모드(report_mode=long — 구간별 추이, [BL-14]).
 
     진행 메시지는 on_progress 로 전달한다. 그래프 노드는 LangGraph 작업 스레드에서 돌지만
     on_progress 는 이 함수를 호출한 스레드에서만 불린다 (Streamlit 화면 출력용).
 
     반환: report(최종 마크다운, 첫 줄은 검증 상태 주석), status, completed, analysis, history, path,
           needs_review(운영자 검토 필요), review_reasons(미해결 항목), fallback_events(예비 모델 전환 기록),
-          period / compare_period(리포트·비교 기간 문자열)
+          period / compare_period(리포트·비교 기간 문자열), report_mode(weekly/long)
     """
     period = period or DEFAULT_PERIOD
-    compare = compare_of(period)
+    compare = compare_of(period, compare_basis)
+    mode = report_mode(period)
+    unit, buckets = buckets_of(period)
+    mode_label = f"장기 리포트({unit}별 추이 {len(buckets)}구간)" if mode == "long" else "주간 리포트"
+    basis_label = COMPARE_BASIS_LABEL.get(compare_basis, compare_basis)
     OUT.mkdir(exist_ok=True)
     trace.setup(OUT)
     for f in OUT.glob("4_draft_r*.md"):
@@ -324,9 +333,10 @@ def run_report(request: str, on_progress: Callable[[str], None] = print, period=
     history: list[dict] = []
     trace.fallback_events.clear()
     graph = build_demo_graph(history)
-    on_progress(f"요청: {request} / 기간: {period[0]} ~ {period[1]} (비교 {compare[0]} ~ {compare[1]}) "
-                f"/ 모델: {DEMO_MODEL} (예비: {DEMO_FALLBACK_MODEL or '없음'})")
-    log(f"[실행] 요청={request!r}, 기간={period[0]} ~ {period[1]}, 비교={compare[0]} ~ {compare[1]}, "
+    on_progress(f"요청: {request} / {mode_label} / 기간: {period[0]} ~ {period[1]} "
+                f"(비교 {basis_label} {compare[0]} ~ {compare[1]}) / 모델: {DEMO_MODEL} (예비: {DEMO_FALLBACK_MODEL or '없음'})")
+    log(f"[실행] 요청={request!r}, 모드={mode_label}, 기간={period[0]} ~ {period[1]}, "
+        f"비교({basis_label})={compare[0]} ~ {compare[1]}, "
         f"모델={DEMO_MODEL}, 예비 모델={DEMO_FALLBACK_MODEL or '없음'}, "
         f"외부 데이터={'없음(재현)' if EMPTY_EXTERNAL else 'CSV'}")
 
@@ -334,10 +344,11 @@ def run_report(request: str, on_progress: Callable[[str], None] = print, period=
     rounds = 0
     last_node = "(없음)"
     try:
-        for mode, chunk in graph.stream({"request": request, "revision_count": 0, "period_start": period[0].isoformat(),
-                                         "period_end": period[1].isoformat()},
+        for kind, chunk in graph.stream({"request": request, "revision_count": 0, "period_start": period[0].isoformat(),
+                                         "period_end": period[1].isoformat(), "compare_basis": compare_basis,
+                                         "report_mode": mode},
                                         stream_mode=["updates", "values"]):
-            if mode == "values":
+            if kind == "values":
                 state = chunk
                 continue
             for node, update in chunk.items():
@@ -392,23 +403,26 @@ def run_report(request: str, on_progress: Callable[[str], None] = print, period=
             "needs_review": bool(state.get("needs_human_review")),
             "review_reasons": state.get("review_reasons", []),
             "fallback_events": list(trace.fallback_events),
-            "period": f"{period[0]} ~ {period[1]}", "compare_period": f"{compare[0]} ~ {compare[1]}"}
+            "period": f"{period[0]} ~ {period[1]}", "compare_period": f"{compare[0]} ~ {compare[1]}",
+            "report_mode": mode, "mode_label": mode_label, "compare_basis": basis_label}
 
 
 def cli_period():
-    """--start=YYYY-MM-DD --end=YYYY-MM-DD (둘 다 없으면 DEFAULT_PERIOD). 데이터 범위는 plan_period 로 확인."""
+    """--start=YYYY-MM-DD --end=YYYY-MM-DD [--compare=yoy] → (기간, 비교 기준).
+    기간을 안 주면 DEFAULT_PERIOD. 데이터 범위는 plan_period 로 확인 (CLI 는 기간을 직접 준 것이라 잘림 확인은 생략)."""
     from datetime import date
-    args = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith(("--start=", "--end=")))
-    if not args:
-        return DEFAULT_PERIOD
+    args = dict(a[2:].split("=", 1) for a in sys.argv[1:] if a.startswith(("--start=", "--end=", "--compare=")))
+    basis = args.get("compare", "previous")
+    if not args.get("start") and not args.get("end"):
+        return DEFAULT_PERIOD, basis
     start, end = (date.fromisoformat(args[k]) if args.get(k) else None for k in ("start", "end"))
     try:
-        s, e, notes = plan_period(start, end, now=date.max)  # CLI 는 '오늘' 제한 없이 데이터 범위만 확인
+        plan = plan_period(start, end, now=date.max, compare_basis=basis, confirmed=True)
     except PeriodError as err:
         sys.exit(str(err).replace("**", ""))
-    for n in notes:
+    for n in plan.notes:
         print(f"[기간] {n}")
-    return s, e
+    return (plan.start, plan.end), basis
 
 
 def main():
@@ -416,10 +430,11 @@ def main():
     trace.setup(OUT)
     no_llm = "--no-llm" in sys.argv
     request = next((a for a in sys.argv[1:] if not a.startswith("--")), "12월 1주차 운영 리포트")
-    period = cli_period()
+    period, basis = cli_period()
 
     if no_llm:
-        state = {"request": request, "period_start": period[0].isoformat(), "period_end": period[1].isoformat()}
+        state = {"request": request, "period_start": period[0].isoformat(), "period_end": period[1].isoformat(),
+                 "compare_basis": basis, "report_mode": report_mode(period)}
         state.update(collect_internal(state))
         state.update(EMPTY_EXTERNAL_DATA if EMPTY_EXTERNAL else collect_external(state))
         log(f"[임시출력] external_data = {summarize(state['external_data'])}")
@@ -431,7 +446,7 @@ def main():
         return
 
     try:
-        result = run_report(request, period=period)
+        result = run_report(request, period=period, compare_basis=basis)
     except Exception as e:
         log(f"[실행] 비정상 종료: {trace.describe_error(e)}")
         raise

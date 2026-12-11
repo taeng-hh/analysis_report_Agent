@@ -1,13 +1,120 @@
 """[2단계 Tool] 지표 계산 + 판정 (knowledge/baseline.md 기준, LLM 사용 X).
 
 src/agents/analyzer.py 의 compute_metrics 가 아직 TODO 라서, 데모용 구현을 여기 둔다.
+
+장기 리포트 모드(report_mode=long, [BL-14]):
+- 건수·금액(매출·결제 건수·환불): 기간 합계와 함께 '주 평균'을 병기 (기간이 길수록 합계가 비례해 커지므로)
+- 사람 수(착용·결제 사용자): 기간 합계로 판정하지 않고 구간 값으로 판정 (같은 사람이 여러 주에 중복 집계되므로)
+  급상승 = 첫 전체 구간 대비 마지막 전체 구간 +50% 이상 & 마지막 구간 100명 이상, 첫 구간 30 미만이면 표본 부족
+- 추이 판정: 구간 값으로 상승 지속 / 하락 지속 / 상승 후 하락 / 하락 후 반등 / 보합·등락 분류.
+  한 구간만 튀는 '일시 급등'은 따로 표시하고 그 구간을 뺀 나머지로 흐름을 판정 (이벤트 효과를 추세로 오해하지 않게)
 """
+from datetime import date
+from statistics import median
+
+# [BL-14] 장기 모드 판정 기준 (⚠️ 예시값, 팀 확정 필요)
+TREND_TOTAL_PCT = 10     # 첫 구간 대비 마지막 구간 ±10% 이상이면 '지속' 판정 후보
+TREND_STEP_TOL_PCT = 3   # '지속' 판정: 구간 사이 반대 방향 변화가 이 % 이내일 때만
+TREND_TURN_PCT = 10      # '상승 후 하락'·'하락 후 반등': 꼭짓점이 처음·끝보다 10% 이상 차이
+SPIKE_RATIO = 1.5        # 한 구간이 나머지 구간 중앙값의 1.5배 이상이면 '일시 급등'
+WEEK_AVG_METRICS = ("총매출(원)", "결제 건수(건)", "환불 건수(건)", "환불 금액(원)")  # 주 평균 병기 대상
 
 
 def pct_change(cur, prev):
     if not prev:
         return "비교 불가(전 기간 0)"
     return round((cur - prev) / prev * 100, 1)
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def classify_trend(values: list, labels: list[str]) -> dict:
+    """구간 값 목록 → 흐름 판정. 숫자가 아닌 값('5명 미만')은 빼고 판정한다."""
+    pts = [(lab, v) for lab, v in zip(labels, values) if _num(v)]
+    if len(pts) < 2:
+        return {"흐름": "구간 부족 — 판정 불가"}
+    spike = None
+    if len(pts) >= 3:
+        for i, (lab, v) in enumerate(pts):
+            rest = [x for j, (_, x) in enumerate(pts) if j != i]
+            if median(rest) > 0 and v >= SPIKE_RATIO * median(rest):
+                spike = i
+                break
+    base = [p for i, p in enumerate(pts) if i != spike]  # 일시 급등 구간은 빼고 흐름 판정
+    v = [x for _, x in base]
+    result = {"흐름": _shape(v)}
+    if spike is not None:
+        result["일시 급등 구간"] = pts[spike][0]
+    return result
+
+
+def _shape(v: list) -> str:
+    if len(v) < 2:
+        return "구간 부족 — 판정 불가"
+    first, last = v[0], v[-1]
+    total = pct_change(last, first)
+    steps = [pct_change(b, a) for a, b in zip(v, v[1:]) if a]
+    steps = [s for s in steps if _num(s)]
+    if _num(total) and total >= TREND_TOTAL_PCT and all(s >= -TREND_STEP_TOL_PCT for s in steps):
+        return f"상승 지속 (첫 구간 대비 {total:+.1f}%)"
+    if _num(total) and total <= -TREND_TOTAL_PCT and all(s <= TREND_STEP_TOL_PCT for s in steps):
+        return f"하락 지속 (첫 구간 대비 {total:+.1f}%)"
+    hi, lo = v.index(max(v)), v.index(min(v))
+    k = 1 + TREND_TURN_PCT / 100
+    if 0 < hi < len(v) - 1 and max(v) >= first * k and max(v) >= last * k:
+        return "상승 후 하락"
+    if 0 < lo < len(v) - 1 and min(v) * k <= first and min(v) * k <= last:
+        return "하락 후 반등"
+    return f"보합·등락 (첫 구간 대비 {total:+.1f}%)" if _num(total) else "보합·등락"
+
+
+def _events_in(events: list[dict], period: str) -> list[str]:
+    s, e = period.split(" ~ ")
+    return [ev["event_name"] for ev in events if ev["start_date"] <= e and ev["end_date"] >= s]
+
+
+def _long_trend(trend: dict, events: list[dict]) -> dict:
+    """구간 표 + 코드 추이 판정. 일평균 매출은 전 구간(부분 구간 포함, 일평균이라 비교 가능),
+    사람 수는 '전체' 구간만으로 판정한다."""
+    rows = trend["구간"]
+    labels = [r["구간"] for r in rows]
+    full = [r for r in rows if r["구간 상태"] == "전체"]
+    judged = {
+        "일평균 매출": classify_trend([r["일평균 매출(원)"] for r in rows], labels),
+        "활성 사용자 수": classify_trend([r["활성 사용자 수(명)"] for r in full], [r["구간"] for r in full]),
+        "결제 사용자 수": classify_trend([r["결제 사용자 수(명)"] for r in full], [r["구간"] for r in full]),
+    }
+    for j in judged.values():
+        if "일시 급등 구간" in j:
+            period = next(r["기간"] for r in rows if r["구간"] == j["일시 급등 구간"])
+            j["급등 구간 이벤트"] = _events_in(events, period) or ["없음 — 원인 확인 필요"]
+    return {"단위": trend["단위"], "구간": rows,
+            "추이 판정": judged,
+            "판정 기준": "일시 급등 구간은 빼고 흐름 판정, 사람 수는 부분 구간 제외 (BL-14)"}
+
+
+def _long_rising(items: list[dict], trend: dict) -> tuple[list, list]:
+    """장기 모드 급상승: 첫 전체 구간 → 마지막 전체 구간 착용 사용자 수 (BL-14, BL-05-8 을 구간 값에 적용)."""
+    rows = trend["구간"]
+    full = [i for i, r in enumerate(rows) if r["구간 상태"] == "전체"]
+    if len(full) < 2:
+        return [], []
+    a, b = full[0], full[-1]
+    rising, near = [], []
+    for r in items:
+        first, last = r["wear_users_by_bucket"][a], r["wear_users_by_bucket"][b]
+        if first < 30:
+            continue                                                                    # BL-05-9 (구간 값)
+        rate = pct_change(last, first)
+        row = {"아이템": r["name"], f"{rows[a]['구간']}(명)": first, f"{rows[b]['구간']}(명)": last,
+               "증감": f"{rate:+.1f}%"}
+        if rate >= 50 and last >= 100:
+            rising.append(row)
+        elif rate >= 30:
+            near.append(row)
+    return rising, near
 
 
 def _pay_metrics(b: dict) -> dict:
@@ -40,9 +147,15 @@ def compute_metrics(state) -> dict:
     ps = internal["payment_summary"]
     cur, prev = _pay_metrics(ps["this"]), _pay_metrics(ps["compare"])
 
+    mode = internal.get("report_mode", "weekly")
+    p_start, p_end = (date.fromisoformat(d) for d in internal["period"].split(" ~ "))
+    weeks = ((p_end - p_start).days + 1) / 7
+
     revenue_table = []
     for k in cur:
         row = {"지표": k, "이번 기간": cur[k], "비교 기간": prev[k]}
+        if mode == "long" and k in WEEK_AVG_METRICS:                                    # BL-14 주 평균
+            row["주 평균(이번)"], row["주 평균(비교)"] = round(cur[k] / weeks), round(prev[k] / weeks)
         if k == "결제 전환율(%)":
             row["증감"] = f"{cur[k] - prev[k]:+.1f}%p"
         else:
@@ -84,9 +197,13 @@ def compute_metrics(state) -> dict:
                    for r in items if r["wear_users_compare"] >= 30 and r["name"] not in {x["아이템"] for x in rising}
                    and isinstance(pct_change(r["wear_users_this"], r["wear_users_compare"]), float)
                    and pct_change(r["wear_users_this"], r["wear_users_compare"]) >= 30]
+    trend = None
+    if mode == "long" and internal.get("trend"):
+        # 장기 모드: 사람 수는 기간 합계가 아니라 구간 값으로 급상승 판정 (BL-14)
+        rising, rising_near = _long_rising(items, internal["trend"])
+        trend = _long_trend(internal["trend"], internal["events"])
 
-    from datetime import date
-    start = date.fromisoformat(internal["period"].split(" ~ ")[0])  # 리포트 기간 시작일
+    start = p_start  # 리포트 기간 시작일
     eligible = [r for r in items if (start - date.fromisoformat(r["release_date"])).days >= 30 and r["price"] > 0 and r["owners"] >= 5]
     for r in eligible:
         r["_rate"] = round(r["wear_users_this"] / r["owners"] * 100, 1) if r["owners"] else 0.0  # BL-04-3
@@ -108,6 +225,12 @@ def compute_metrics(state) -> dict:
         new_rows.append({"아이템": r["name"], "카테고리": r["category"], "출시일": r["release_date"],
                          "출시 후 착용 사용자 수(명)": r["new_item_7day_wear_users"],
                          "관측 일수": r["new_item_days_observed"], "판정": verdict})
+    if trend:  # 장기 모드: 출시 시점(구간)별로 묶어 보여 줌
+        for row in new_rows:
+            row["출시 구간"] = next((b["구간"] for b in trend["구간"]
+                                  if b["기간"].split(" ~ ")[0] <= row["출시일"] <= b["기간"].split(" ~ ")[1]),
+                                 "기간 시작 전 출시")
+        new_rows.sort(key=lambda r: r["출시일"])
 
     total = internal["outfit_usage"]["total_wear_count"]
     cat_share = {}
@@ -115,8 +238,9 @@ def compute_metrics(state) -> dict:
         cat_share.setdefault(r["category"], [0, 0])
         cat_share[r["category"]][0] += r["wear_count_this"]
         cat_share[r["category"]][1] += r["wear_count_compare"]
-    category_share = {c: {"이번 기간(%)": round(v[0] / total["this"] * 100, 1),
-                          "비교 기간(%)": round(v[1] / total["compare"] * 100, 1)} for c, v in cat_share.items()}  # BL-04-4
+    category_share = {c: {"이번 기간(%)": round(v[0] / total["this"] * 100, 1) if total["this"] else 0,
+                          "비교 기간(%)": round(v[1] / total["compare"] * 100, 1) if total["compare"] else 0}
+                      for c, v in cat_share.items()}  # BL-04-4
 
     style = internal["outfit_usage"]["style_tag_wear_count"]
     style_share = sorted(
@@ -163,9 +287,22 @@ def compute_metrics(state) -> dict:
         "excluded_for_no_source": external.get("excluded", []),
     }
 
+    long_mode = {}
+    if trend:
+        long_mode = {
+            "trend": trend,
+            "long_report_rules": {
+                "주 평균": "건수·금액은 revenue.table 의 '주 평균' 열로 비교 (기간 합계는 기간 길이에 비례)",
+                "급상승": f"items.rising 은 {trend['구간'][0]['구간']} 등 첫 전체 구간 → 마지막 전체 구간 착용 사용자 수 기준",
+                "표본 부족": "구간 값이 30 미만이면 증감 해석 금지 (BL-05-9 를 구간 값에 적용)",
+            },
+        }
     return {
         "period": internal["period"],
         "compare_period": internal["compare_period"],
+        "report_mode": mode,
+        "compare_basis": internal.get("compare_basis", "직전 같은 길이 기간"),
+        **long_mode,
         "revenue": {
             "table": revenue_table,
             "revenue_change_pct": rev_rate,

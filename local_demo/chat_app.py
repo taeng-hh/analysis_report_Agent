@@ -8,6 +8,7 @@
 할 수 있는 것 (메시지마다 LLM 이 의도를 분류):
 - report   : "이번주 운영 리포트 만들어줘" → 오늘 날짜 기준으로 기간 계산·데이터 범위 확인 후
              run_demo.run_report() 실행 (기간 규칙: pipeline/collectors.py 의 plan_period)
+             기간이 14일 이상이면 장기 리포트(주별·월별 추이), 요청 기간이 데이터 부족으로 크게 잘리면 먼저 확인
 - followup : "매출이 왜 올랐어?" → 생성된 리포트·분석 결과(JSON)만 근거로 답변
              (리포트가 아직 없으면 LLM 없이 계산한 분석 결과로 답변)
 - chat     : 인사·일상 대화·일반 질문 → 자유롭게 답변 (서비스 수치는 지어내지 않음)
@@ -26,8 +27,8 @@ from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_demo  # noqa: E402  (프로젝트 루트로 이동, .env 로드, sys.path 설정)
-from pipeline.collectors import (PeriodError, compare_of, data_range, latest_full_week,  # noqa: E402
-                                 plan_period, today)
+from pipeline.collectors import (COMPARE_BASIS_LABEL, PeriodError, compare_of, data_range,  # noqa: E402
+                                 latest_full_week, plan_period, today)
 from pipeline.export import markdown_to_pdf  # noqa: E402
 
 HISTORY_TURNS = 8  # LLM 에 넘길 최근 대화 수
@@ -53,6 +54,8 @@ class Intent(BaseModel):
         description="report=리포트 새로 생성 요청, followup=리포트·서비스 데이터에 대한 질문, chat=인사·일상·일반 질문")
     period_start: str | None = Field(None, description="사용자가 기간을 말한 report 요청일 때만, YYYY-MM-DD")
     period_end: str | None = Field(None, description="사용자가 기간을 말한 report 요청일 때만, YYYY-MM-DD")
+    compare_basis: Literal["previous", "yoy"] = Field(
+        "previous", description="report 요청의 비교 기준. '작년 대비', '전년 동기' 등을 말하면 yoy, 아니면 previous")
 
 
 ROUTER_PROMPT = """당신은 포켓트윈(캐릭터 꾸미기 앱) 운영 리포트 챗봇의 요청 분류기입니다.
@@ -69,8 +72,14 @@ report 이고 사용자가 기간을 말했으면 오늘 날짜를 기준으로 
 - '지난주' = 지난주 월요일 ~ 일요일, '지지난주' = 그 전 주
 - '최근 일주일', '최근 7일' = 오늘 포함 7일 (오늘-6일 ~ 오늘)
 - 'N월 M주차' = 그 달 1일이 들어 있는 주를 1주차로 보고 월요일 ~ 일요일
+- '최근 N주' = 오늘 포함 N×7일, '지난 N주' = 지난주 일요일까지의 N×7일
+- 'N월', 'N월 한 달' = 그 달 1일 ~ 말일 (연도를 말하지 않으면 오늘 기준 가장 최근의 그 달)
+- '최근 N개월', '두 달' 등 = 오늘로부터 N개월 전 같은 날의 다음 날 ~ 오늘
+- 'N분기' = 1분기 1/1~3/31, 2분기 4/1~6/30, 3분기 7/1~9/30, 4분기 10/1~12/31
 - 날짜를 직접 말하면 그 날짜 그대로
+- 직전에 챗봇이 특정 기간으로 만들지 물었고 사용자가 동의하면, 챗봇이 제안한 그 기간을 채우세요
 기간을 말하지 않았으면 비워 두세요 (시스템이 지난주로 정합니다). 보유 데이터 기간 밖이어도 계산한 그대로 채우세요.
+'작년 대비', '전년 동기 대비'처럼 비교 기준을 말하면 compare_basis 를 yoy 로, 아니면 previous 로 두세요.
 
 [최근 대화]
 {history}
@@ -102,7 +111,7 @@ def _period_vars() -> dict:
     """프롬프트용 기간 값: 최근 리포트의 기간(없으면 기본 분석 기간)과 보유 데이터 기간."""
     report = st.session_state.get("report")
     p = report["period"] if report and report.get("period") else latest_full_week()
-    c = compare_of(p)
+    c = report["compare"] if report and report.get("compare") else compare_of(p)
     return {"p0": p[0], "p1": p[1], "c0": c[0], "c1": c[1], "d0": DATA_FIRST, "d1": DATA_LAST}
 
 
@@ -182,21 +191,44 @@ def strip_status(report: str) -> str:
 
 
 # ── 처리 ────────────────────────────────────────────────────────────────────
+def _plan(intent: Intent):
+    """요청 기간 확정. 직전에 '잘린 기간으로 만들까요?'라고 물었고(pending_period) 이번 요청이 그 기간이면 확인된 것으로 본다."""
+    start, end = _parse_date(intent.period_start), _parse_date(intent.period_end)
+    pending = st.session_state.get("pending_period")
+    st.session_state.pending_period = None
+    if pending and not start and not end:  # "응", "그렇게 해줘" — 기간 없이 동의
+        start, end = pending["start"], pending["end"]
+    plan = plan_period(start, end, compare_basis=intent.compare_basis)
+    if plan.confirm and pending and (plan.start, plan.end) == (pending["start"], pending["end"]):
+        plan = plan._replace(confirm=None)  # 이미 물어본 그 기간에 동의함
+    return plan
+
+
 def handle_report(intent: Intent) -> dict:
     # 기간: LLM 은 말을 날짜로 바꾸기만 하고(intent), 오늘·데이터 범위에 맞춰 자르고 확인하는 건 코드(plan_period)
     try:
-        start, end, notes = plan_period(_parse_date(intent.period_start), _parse_date(intent.period_end))
+        plan = _plan(intent)
     except PeriodError as e:
         st.markdown(str(e))
         return {"role": "assistant", "content": str(e)}
-    compare = compare_of((start, end))
-    st.markdown(f"리포트 기간 **{start} ~ {end}** (비교 기간 {compare[0]} ~ {compare[1]})"
-                + "".join(f"\n- {n}" for n in notes))
+    start, end, compare = plan.start, plan.end, plan.compare
+    if plan.confirm:  # 요청보다 크게 짧아짐 → 만들지 않고 확인
+        st.session_state.pending_period = {"start": start, "end": end}
+        text = plan.confirm + "".join(f"\n- {n}" for n in plan.notes)
+        st.markdown(text)
+        return {"role": "assistant", "content": text}
+
+    basis_label = COMPARE_BASIS_LABEL[plan.compare_basis]
+    mode_label = "장기 리포트 (구간별 추이 포함)" if plan.mode == "long" else "주간 리포트"
+    st.markdown(f"**{mode_label}** · 리포트 기간 **{start} ~ {end}** (비교 기준: {basis_label} {compare[0]} ~ {compare[1]})"
+                + "".join(f"\n- {n}" for n in plan.notes))
 
     user_text = st.session_state.messages[-1]["content"]
-    request = f"{start} ~ {end} 운영 리포트 (비교 기간 {compare[0]} ~ {compare[1]}, 사용자 요청: {user_text})"
+    request = (f"{start} ~ {end} {mode_label} (비교 기준: {basis_label} {compare[0]} ~ {compare[1]}, "
+               f"사용자 요청: {user_text})")
     with st.status("리포트 생성 중… 초안·검증을 반복해 수 분 걸릴 수 있어요", expanded=True) as box:
-        result = run_demo.run_report(request, on_progress=st.write, period=(start, end))
+        result = run_demo.run_report(request, on_progress=st.write, period=(start, end),
+                                     compare_basis=plan.compare_basis)
         box.update(label=f"리포트 생성 끝 — {result['status']}",
                    state="complete" if result["completed"] else "error", expanded=False)
 
@@ -210,7 +242,8 @@ def handle_report(intent: Intent) -> dict:
     with st.spinner("다운로드 파일(MD·PDF) 준비 중…"):
         files = report_files(result["report"], (start, end))
     st.session_state.report = {"text": body, "raw": result["report"], "status": result["status"],
-                               "analysis": result["analysis"], "files": files, "period": (start, end)}
+                               "analysis": result["analysis"], "files": files, "period": (start, end),
+                               "compare": compare, "mode": plan.mode}
     return {"role": "assistant", "content": body, "kind": "report", "status": result["status"], "files": files}
 
 
@@ -248,6 +281,7 @@ st.caption(f"로컬 데모(가상 데이터) · 오늘 {today()} · 데이터 �
 if "messages" not in st.session_state:
     st.session_state.messages = [{"role": "assistant", "content": WELCOME}]
     st.session_state.report = None
+    st.session_state.pending_period = None  # '잘린 기간으로 만들까요?' 확인 대기 중인 기간
 
 with st.sidebar:
     st.subheader("리포트")
