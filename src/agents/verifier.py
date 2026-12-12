@@ -14,6 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from src.agents.analyzer import no_compare, target_of, target_text
 from src.config import get_llm
 from src.prompt_format import select_for_verify, to_prompt_json
 from src.rag import build_context, get_section, retrieve
@@ -121,6 +122,20 @@ LONG_INSTRUCTIONS = """- 이 리포트는 기간 14일 이상의 장기 리포�
   섹션 순서는 [VC-04-2] 대신 [VC-09-5]([BL-14] 장기 형식)로 검사하세요.
   구간 수치·추이 판정의 원본은 [분석 결과]의 trend 입니다.
 """
+# 비교 없는 장기 리포트(비교 기간 데이터 없음, 분석 결과 compare_period=null)일 때 추가로 붙는 규칙
+PLAN_INSTRUCTIONS = """- 이 리포트는 {target} 운영 제안서입니다 ([VC-04-7]). 분석 결과는 제안 대상 기간 직전 기간의 실적이고,
+  제안 대상 기간({target}) 데이터는 없습니다 — 그 기간 데이터가 없다고 반려하거나 need_data 로 요청하지 마세요.
+  대신 ① 운영 제안이 제안 대상 기간에 실행할 행동으로 쓰였는지, ② 제안 대상 기간의 실적·수치를 예측하거나 지어내지 않았는지([VC-01-6]),
+  ③ 분석 수치가 분석 기간 실적으로 쓰였는지 검사하세요. 맨 위 '제안 대상'·'분석 기간' 줄은 코드가 쓴 것이니 검사하지 마세요.
+"""
+
+NO_COMPARE_INSTRUCTIONS = """- 이 리포트는 비교 기간 데이터가 없는 장기 리포트입니다 (보유 데이터 이전 기간이라 비교 기간을 만들 수 없음).
+  비교 기간 값 병기·증감 부호([VC-02-11]), 매출 변화 분해([VC-02-5]), 비교 기준 상승/하락 판정([VC-02-3])은 검사하지 마세요.
+  대신 ① 초안에 비교 기간 대비 증감·비교 수치를 지어내지 않았는지([VC-01-6]),
+  ② 판단·제안이 기간 안 구간 추이(trend)와 기간 수준 지표·교차분석에 근거하는지([VC-02-4]),
+  ③ 주의사항에 비교 기간 데이터가 없다는 한계가 적혀 있는지 검사하세요.
+  비교 기간·전년 동기 데이터는 need_data 로 요청하지 마세요 (수집 불가).
+"""
 
 
 def _tokens(text: str) -> set[str]:
@@ -173,7 +188,10 @@ def verify(state: ReportState) -> dict:
     selected, note = select_for_verify(analysis, draft)
     request_log = state.get("request_log", [])
     mode = state.get("report_mode", "weekly")
-    instructions = VERIFY_INSTRUCTIONS + (LONG_INSTRUCTIONS if mode == "long" else "")
+    target = target_text(target_of(state))
+    instructions = (VERIFY_INSTRUCTIONS + (LONG_INSTRUCTIONS if mode == "long" else "")
+                    + (NO_COMPARE_INSTRUCTIONS if no_compare(analysis) else "")
+                    + (PLAN_INSTRUCTIONS.format(target=target) if target else ""))
     llm = get_llm().with_structured_output(VerificationOutput)
     result = llm.invoke(
         f"{instructions}\n\n[검증 가이드라인]\n{load_guidelines(mode)}\n\n"

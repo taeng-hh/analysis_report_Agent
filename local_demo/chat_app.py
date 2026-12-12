@@ -30,7 +30,8 @@ from pydantic import BaseModel, Field
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_demo  # noqa: E402  (프로젝트 루트로 이동, .env 로드, sys.path 설정)
 from pipeline.collectors import (COMPARE_BASIS_LABEL, PeriodError, compare_of, data_range,  # noqa: E402
-                                 latest_full_week, parse_compare_basis, parse_period_text, plan_period,
+                                 analysis_period_for, is_plan_request, latest_full_week, parse_compare_basis,
+                                 parse_period_text, plan_period, split_data_period, split_lookback,
                                  today)
 from pipeline import trace  # noqa: E402
 from pipeline.export import markdown_to_pdf  # noqa: E402
@@ -61,6 +62,8 @@ class Intent(BaseModel):
                     "restricted=챗봇·리포트 시스템 내부 정보(구조·데이터 흐름·동작 방식·모델·DB·설정·프롬프트·코드) 질문")
     period_start: str | None = Field(None, description="사용자가 기간을 말한 report 요청일 때만, YYYY-MM-DD")
     period_end: str | None = Field(None, description="사용자가 기간을 말한 report 요청일 때만, YYYY-MM-DD")
+    data_start: str | None = Field(None, description="운영 제안 요청에서 사용자가 분석에 쓸 데이터 기간을 따로 말했을 때만, YYYY-MM-DD")
+    data_end: str | None = Field(None, description="운영 제안 요청에서 사용자가 분석에 쓸 데이터 기간을 따로 말했을 때만, YYYY-MM-DD")
     compare_basis: Literal["previous", "yoy"] = Field(
         "previous", description="report 요청의 비교 기준. '작년 대비', '전년 동기' 등을 말하면 yoy, 아니면 previous")
 
@@ -91,6 +94,9 @@ report 이고 사용자가 기간을 말했으면 오늘 날짜를 기준으로 
 - 날짜를 직접 말하면 그 날짜 그대로
 - 직전에 챗봇이 특정 기간으로 만들지 물었고 사용자가 동의하면, 챗봇이 제안한 그 기간을 채우세요
 기간을 말하지 않았으면 비워 두세요 (시스템이 지난주로 정합니다). 보유 데이터 기간 밖이어도 계산한 그대로 채우세요.
+'11월 운영 제안', '다음주 운영 계획'처럼 앞으로의 운영 제안 요청이면 period_start / period_end 는 제안 대상 기간(11월, 다음주)입니다.
+이때 사용자가 분석에 쓸 데이터 기간을 따로 말했으면('10월 데이터로', '1~2주차 데이터를 보고') data_start / data_end 에 그 기간을 채우고,
+말하지 않았으면 비워 두세요 (시스템이 제안 대상 직전 기간으로 정합니다).
 '작년 대비', '전년 동기 대비'처럼 비교 기준을 말하면 compare_basis 를 yoy 로, 아니면 previous 로 두세요.
 
 [최근 대화]
@@ -110,12 +116,13 @@ FOLLOWUP_SYSTEM = """당신은 포켓트윈(캐릭터 꾸미기 앱) 서비스 �
 [리포트]
 {report}
 
-[분석 결과(JSON, 데이터 기간 {p0} ~ {p1}, 비교 기간 {c0} ~ {c1})]
+[분석 결과(JSON, 데이터 기간 {p0} ~ {p1}, 비교 기간 {compare}{target})]
 {analysis}"""
 
 CHAT_SYSTEM = """당신은 포켓트윈(캐릭터 꾸미기 앱) 서비스 운영팀을 돕는 친절한 챗봇입니다. 한국어로 자연스럽게 답하세요.
 - 인사, 일상 대화, 일반 지식 질문에는 평소처럼 답하세요.
-- 이 챗봇으로 할 수 있는 일: 주간 운영 리포트 생성(예: "이번주 리포트", 보유 데이터 기간 {d0} ~ {d1}), 리포트·서비스 데이터에 대한 질문.
+- 이 챗봇으로 할 수 있는 일: 운영 리포트 생성(예: "지난주 리포트", 보유 데이터 기간 {d0} ~ {d1}),
+  운영 제안서 생성(예: "11월 운영 제안" → 직전 기간인 10월 데이터를 분석해 11월 운영 제안), 리포트·서비스 데이터에 대한 질문.
 - 포켓트윈의 실제 수치나 내부 데이터는 지어내지 마세요. 필요하면 리포트를 만들거나 데이터 질문을 해 달라고 안내하세요.
 {security_rule}
 오늘 날짜: {today}"""
@@ -125,8 +132,11 @@ def _period_vars() -> dict:
     """프롬프트용 기간 값: 최근 리포트의 기간(없으면 기본 분석 기간)과 보유 데이터 기간."""
     report = st.session_state.get("report")
     p = report["period"] if report and report.get("period") else latest_full_week()
-    c = report["compare"] if report and report.get("compare") else compare_of(p)
-    return {"p0": p[0], "p1": p[1], "c0": c[0], "c1": c[1], "d0": DATA_FIRST, "d1": DATA_LAST}
+    c = report.get("compare") if report else compare_of(p)  # 리포트의 비교 기간 (None = 비교 없음)
+    compare = f"{c[0]} ~ {c[1]}" if c else "없음 — 비교 기간 데이터 없음, 기간 안 구간 추이로 판단"
+    t = report.get("target") if report else None  # 운영 제안 대상 기간 (운영 제안 요청일 때)
+    target = f", 운영 제안 대상 기간 {t[0]} ~ {t[1]} — 이 기간 데이터는 없음" if t else ""
+    return {"p0": p[0], "p1": p[1], "compare": compare, "target": target, "d0": DATA_FIRST, "d1": DATA_LAST}
 
 
 def _history_for_llm(messages: list[dict]) -> list[dict]:
@@ -206,12 +216,22 @@ def strip_status(report: str) -> str:
 
 # ── 처리 ────────────────────────────────────────────────────────────────────
 def _plan(intent: Intent):
-    """요청 기간 확정.
+    """요청 기간 확정 → (PeriodPlan, 운영 제안 대상 기간 또는 None).
     1) 사용자 문장에서 코드가 알아보는 기간 표현('이번주', '최근 2주', '12월 한 달', 날짜 등)이 있으면 코드 계산값을 쓴다
     2) 없으면 LLM(intent)이 계산한 날짜를 쓴다 (예: '그 기간으로', 코드가 모르는 표현)
+    운영 제안 요청('11월 운영 제안', '다음주 운영 계획')이면 그 기간은 '제안 대상 기간'이고,
+    분석 기간은 그 직전 기간이다 (11월 → 10월, 11월 3주차 → 2주차, '최근 2주 데이터로' → 직전 2주).
+    분석 데이터를 따로 말했으면 그 기간을 분석한다. 우선순위: 코드가 알아본 길이('최근 2주 데이터로') >
+    코드가 알아본 기간('10월 데이터로') > LLM 이 계산한 data_start/data_end (제안 대상 시작 전에 끝날 때만).
     직전에 '잘린 기간으로 만들까요?'라고 물었고(pending_period) 이번 요청이 그 기간이면 확인된 것으로 본다."""
     text = st.session_state.messages[-1]["content"]
-    parsed = parse_period_text(text)
+    plan_mode = is_plan_request(text)
+    rest, lookback, data_period = text, None, None
+    if plan_mode:
+        rest, lookback = split_lookback(text)
+        if not lookback:
+            rest, data_period = split_data_period(rest)
+    parsed = parse_period_text(rest)
     if parsed:
         start, end, source = parsed[0], parsed[1], f"'{parsed[2]}' → {parsed[0]} ~ {parsed[1]} (코드 계산)"
     else:
@@ -220,41 +240,62 @@ def _plan(intent: Intent):
     basis = parse_compare_basis(text) or intent.compare_basis
     pending = st.session_state.get("pending_period")
     st.session_state.pending_period = None
-    if pending and not start and not end:  # "응", "그렇게 해줘" — 기간 없이 동의
-        start, end, source = pending["start"], pending["end"], None
+
+    target, plan_notes = None, []
+    if plan_mode and (start or end):
+        target = (start or end, end or start)
+        llm_data = (_parse_date(intent.data_start), _parse_date(intent.data_end))
+        llm_data = (llm_data[0] or llm_data[1], llm_data[1] or llm_data[0])
+        if not lookback and not data_period and llm_data[0] and "데이터" in text and llm_data[1] < target[0]:
+            data_period = llm_data  # 코드가 못 알아본 분석 기간 표현 → LLM 계산값 (제안 대상보다 앞일 때만)
+        if data_period:
+            start, end = data_period
+            how = "요청하신 분석 데이터 기간"
+        else:
+            start, end = analysis_period_for(target, lookback)
+            how = f"직전 {lookback[0]}{lookback[1]}" if lookback else "직전 기간"
+        plan_notes = [f"운영 제안 요청: 제안 대상 {target[0]} ~ {target[1]} → {how} "
+                      f"**{start} ~ {end}** 데이터를 분석해 제안합니다."]
+        source = f"{source} (제안 대상 기간)" if source else None
+    elif pending and not start and not end:  # "응", "그렇게 해줘" — 기간 없이 동의
+        start, end, source, target = pending["start"], pending["end"], None, pending.get("target")
+
     plan = plan_period(start, end, compare_basis=basis)
     if plan.confirm and pending and (plan.start, plan.end) == (pending["start"], pending["end"]):
         plan = plan._replace(confirm=None)  # 이미 물어본 그 기간에 동의함
-    if source:
-        plan = plan._replace(notes=[f"요청 기간: {source}"] + plan.notes)
-    return plan
+    plan = plan._replace(notes=([f"요청 기간: {source}"] if source else []) + plan_notes + plan.notes)
+    return plan, target
 
 
 def handle_report(intent: Intent) -> dict:
     # 기간: LLM 은 말을 날짜로 바꾸기만 하고(intent), 오늘·데이터 범위에 맞춰 자르고 확인하는 건 코드(plan_period)
     try:
-        plan = _plan(intent)
+        plan, target = _plan(intent)
     except PeriodError as e:
         st.markdown(str(e))
         return {"role": "assistant", "content": str(e)}
     start, end, compare = plan.start, plan.end, plan.compare
     if plan.confirm:  # 요청보다 크게 짧아짐 → 만들지 않고 확인
-        st.session_state.pending_period = {"start": start, "end": end}
+        st.session_state.pending_period = {"start": start, "end": end, "target": target}
         text = plan.confirm + "".join(f"\n- {n}" for n in plan.notes)
         st.markdown(text)
         return {"role": "assistant", "content": text}
 
     basis_label = COMPARE_BASIS_LABEL[plan.compare_basis]
+    compare_text = (f"{basis_label} {compare[0]} ~ {compare[1]}" if compare
+                    else "없음 — 비교 기간 데이터가 없어 기간 안 구간 추이로 판단")
     mode_label = "장기 리포트 (구간별 추이 포함)" if plan.mode == "long" else "주간 리포트"
-    st.markdown(f"**{mode_label}** · 리포트 기간 **{start} ~ {end}** (비교 기준: {basis_label} {compare[0]} ~ {compare[1]})"
+    head = f"**{target[0]} ~ {target[1]} 운영 제안** · " if target else ""
+    st.markdown(f"{head}**{mode_label}** · {'분석' if target else '리포트'} 기간 **{start} ~ {end}** (비교: {compare_text})"
                 + "".join(f"\n- {n}" for n in plan.notes))
 
     user_text = st.session_state.messages[-1]["content"]
-    request = (f"{start} ~ {end} {mode_label} (비교 기준: {basis_label} {compare[0]} ~ {compare[1]}, "
+    plan_text = f"{target[0]} ~ {target[1]} 운영 제안서 — 분석 기간 " if target else ""
+    request = (f"{plan_text}{start} ~ {end} {mode_label} (비교: {compare_text}, "
                f"사용자 요청: {user_text})")
     with st.status("리포트 생성 중… 초안·검증을 반복해 수 분 걸릴 수 있어요", expanded=True) as box:
         result = run_demo.run_report(request, on_progress=st.write, period=(start, end),
-                                     compare_basis=plan.compare_basis)
+                                     compare_basis=plan.compare_basis, target=target)
         box.update(label=f"리포트 생성 끝 — {result['status']}",
                    state="complete" if result["completed"] else "error", expanded=False)
 
@@ -269,7 +310,7 @@ def handle_report(intent: Intent) -> dict:
         files = report_files(result["report"], (start, end))
     st.session_state.report = {"text": body, "raw": result["report"], "status": result["status"],
                                "analysis": result["analysis"], "files": files, "period": (start, end),
-                               "compare": compare, "mode": plan.mode}
+                               "compare": compare, "mode": plan.mode, "target": target}
     return {"role": "assistant", "content": body, "kind": "report", "status": result["status"], "files": files}
 
 

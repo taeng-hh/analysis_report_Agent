@@ -42,6 +42,8 @@ class ReportState(TypedDict, total=False):
     period_end: str                   # 리포트 기간 끝 (YYYY-MM-DD)
     compare_basis: str                # 비교 기준: previous(직전 같은 길이 기간, 기본) / yoy(전년 동기)
     report_mode: str                  # weekly(주간) / long(기간 14일 이상 장기 — 구간별 추이, [BL-14])
+    target_start: str                 # 운영 제안 대상 기간 시작 (운영 제안 요청일 때만). 리포트 기간은 그 직전 기간
+    target_end: str                   # 운영 제안 대상 기간 끝
 
     # 1단계: 수집
     internal_data: InternalData

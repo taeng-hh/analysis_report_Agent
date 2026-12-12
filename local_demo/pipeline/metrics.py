@@ -27,12 +27,19 @@ MASKED_VALUE = "비공개(5명 미만)"
 MASKED_SORT = 4.5  # 인기 순위 정렬·평균용 대표값 (가린 값은 실제 1~4명 → 5명 이상인 값보다 아래로)
 MASKED_LOW = 1     # 비인기(착용률 낮은 순) 정렬용 하한 — 착용자가 매우 적은 아이템이 비인기 목록에서 빠지지 않게
 
+# 장기 리포트 '비교 없음' 모드: 비교 기간 데이터가 없으면 수집 단계가 비교 값을 None 으로 넘긴다 (0 이 아님).
+# 비교 값·증감·비교 기준 판정은 아래 문자열로 표시하고, 판단은 기간 안 구간 추이(trend)로 한다 ([BL-14]).
+NO_COMPARE = "비교 기간 데이터 없음"
+NO_COMPARE_RATE = "비교 불가(비교 기간 데이터 없음)"
+
 
 def _num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
 def pct_change(cur, prev):
+    if cur is None or prev is None or NO_COMPARE in (cur, prev):
+        return NO_COMPARE_RATE
     if not (_num(cur) and _num(prev)):
         return MASKED_RATE
     if not prev:
@@ -52,6 +59,18 @@ def _at_least(v, n) -> bool:
 
 def _sort_val(v) -> float:
     return v if _num(v) else MASKED_SORT
+
+
+def _cmp(v):
+    """비교 기간 값 표시 — 비교 기간 데이터가 없으면(None) NO_COMPARE."""
+    return NO_COMPARE if v is None else v
+
+
+def _pp_diff(cur, prev):
+    """비율 차이(%p) — 숫자, 또는 계산할 수 없는 사유 문자열."""
+    if NO_COMPARE in (cur, prev):
+        return NO_COMPARE_RATE
+    return round(cur - prev, 1) if _num(cur) and _num(prev) else MASKED_RATE
 
 
 def classify_trend(values: list, labels: list[str]) -> dict:
@@ -174,7 +193,9 @@ def compute_metrics(state) -> dict:
     internal = state.get("internal_data", {})
     external = state.get("external_data", {})
     ps = internal["payment_summary"]
-    cur, prev = _pay_metrics(ps["this"]), _pay_metrics(ps["compare"])
+    cur = _pay_metrics(ps["this"])
+    has_compare = ps["compare"] is not None  # False = 장기 리포트 '비교 없음' 모드
+    prev = _pay_metrics(ps["compare"]) if has_compare else {k: NO_COMPARE for k in cur}
 
     mode = internal.get("report_mode", "weekly")
     p_start, p_end = (date.fromisoformat(d) for d in internal["period"].split(" ~ "))
@@ -184,32 +205,33 @@ def compute_metrics(state) -> dict:
     for k in cur:
         row = {"지표": k, "이번 기간": cur[k], "비교 기간": prev[k]}
         if mode == "long" and k in WEEK_AVG_METRICS:                                    # BL-14 주 평균
-            row["주 평균(이번)"], row["주 평균(비교)"] = round(cur[k] / weeks), round(prev[k] / weeks)
+            row["주 평균(이번)"] = round(cur[k] / weeks)
+            row["주 평균(비교)"] = round(prev[k] / weeks) if _num(prev[k]) else prev[k]
         if k == "결제 전환율(%)":
-            row["증감"] = f"{cur[k] - prev[k]:+.1f}%p" if _num(cur[k]) and _num(prev[k]) else MASKED_RATE
+            d = _pp_diff(cur[k], prev[k])
+            row["증감"] = f"{d:+.1f}%p" if _num(d) else d
         else:
             row["증감"] = _fmt_rate(pct_change(cur[k], prev[k]))
-            if k.endswith("(명)") and not _at_least(prev[k], 30):
+            if k.endswith("(명)") and has_compare and not _at_least(prev[k], 30):
                 row["비고"] = "표본 부족 (BL-05-9)"
         revenue_table.append(row)
 
     rev_rate = pct_change(cur["총매출(원)"], prev["총매출(원)"])
-    conv_diff = (round(cur["결제 전환율(%)"] - prev["결제 전환율(%)"], 1)
-                 if _num(cur["결제 전환율(%)"]) and _num(prev["결제 전환율(%)"]) else MASKED_RATE)
+    conv_diff = _pp_diff(cur["결제 전환율(%)"], prev["결제 전환율(%)"])
     revenue_total = cur["총매출(원)"]
     product_share = {k: {"매출(원)": v, "비중(%)": round(v / revenue_total * 100, 1) if revenue_total else 0}
                      for k, v in ps["this"]["revenue_by_product_type"].items()}        # BL-03-7
-    product_share_prev = ps["compare"]["revenue_by_product_type"]
+    product_share_prev = ps["compare"]["revenue_by_product_type"] if has_compare else NO_COMPARE
 
     # 아이템
     items = internal["outfit_usage"]["items"]
     # 기본 지급(무료) 아이템은 모든 사용자가 보유해 순위를 독점하므로 인기 순위에서 제외하고 따로 표기
-    basic = [{"아이템": r["name"], "착용 사용자 수(명)": r["wear_users_this"], "전주(명)": r["wear_users_compare"]}
+    basic = [{"아이템": r["name"], "착용 사용자 수(명)": r["wear_users_this"], "전주(명)": _cmp(r["wear_users_compare"])}
              for r in items if r["price"] == 0]
     ranked = sorted((r for r in items if r["price"] > 0),
                     key=lambda r: (_sort_val(r["wear_users_this"]), r["wear_count_this"]), reverse=True)
     top10 = [{"순위": i + 1, "아이템": r["name"], "카테고리": r["category"], "착용 사용자 수(명)": r["wear_users_this"],
-              "전주 착용 사용자 수(명)": r["wear_users_compare"], "착용 횟수(회)": r["wear_count_this"]}
+              "전주 착용 사용자 수(명)": _cmp(r["wear_users_compare"]), "착용 횟수(회)": r["wear_count_this"]}
              for i, r in enumerate(ranked[:10])]                                        # BL-05-5
     top10_names = {r["아이템"] for r in top10}
 
@@ -274,15 +296,17 @@ def compute_metrics(state) -> dict:
     for r in items:
         cat_share.setdefault(r["category"], [0, 0])
         cat_share[r["category"]][0] += r["wear_count_this"]
-        cat_share[r["category"]][1] += r["wear_count_compare"]
+        cat_share[r["category"]][1] += r["wear_count_compare"] or 0
     category_share = {c: {"이번 기간(%)": round(v[0] / total["this"] * 100, 1) if total["this"] else 0,
-                          "비교 기간(%)": round(v[1] / total["compare"] * 100, 1) if total["compare"] else 0}
+                          "비교 기간(%)": (NO_COMPARE if total["compare"] is None
+                                         else round(v[1] / total["compare"] * 100, 1) if total["compare"] else 0)}
                       for c, v in cat_share.items()}  # BL-04-4
 
     style = internal["outfit_usage"]["style_tag_wear_count"]
+    sc = style["compare"]  # None = 비교 기간 데이터 없음
     style_share = sorted(
-        ({"스타일 태그": t, "이번 기간 착용 횟수(회)": c, "비교 기간(회)": style["compare"].get(t, 0),
-          "증감": (lambda x: x if isinstance(x, str) else f"{x:+.1f}%")(pct_change(c, style["compare"].get(t, 0)))}
+        ({"스타일 태그": t, "이번 기간 착용 횟수(회)": c, "비교 기간(회)": sc.get(t, 0) if sc is not None else NO_COMPARE,
+          "증감": _fmt_rate(pct_change(c, sc.get(t, 0) if sc is not None else None))}
          for t, c in style["this"].items()), key=lambda r: r["이번 기간 착용 횟수(회)"], reverse=True)[:12]
 
     # 외부 ↔ 내부 교차분석 (BL-08)
@@ -332,11 +356,15 @@ def compute_metrics(state) -> dict:
                 "주 평균": "건수·금액은 revenue.table 의 '주 평균' 열로 비교 (기간 합계는 기간 길이에 비례)",
                 "급상승": f"items.rising 은 {trend['구간'][0]['구간']} 등 첫 전체 구간 → 마지막 전체 구간 착용 사용자 수 기준",
                 "표본 부족": "구간 값이 30 미만이면 증감 해석 금지 (BL-05-9 를 구간 값에 적용)",
+                **({} if has_compare else {
+                    "비교 없음": "비교 기간 데이터가 없어 기간 간 증감·비교 기준 판정(상승/하락)은 없음 — "
+                               "trend(구간 추이·전환점·일시 급등)로 흐름을 판단하고, 그것을 다음 기간 운영 제안의 근거로 쓴다"}),
             },
         }
     return {
         "period": internal["period"],
-        "compare_period": internal["compare_period"],
+        "compare_period": internal["compare_period"],   # None = 비교 없음 (장기 리포트)
+        "compare_available": has_compare,
         "report_mode": mode,
         "compare_basis": internal.get("compare_basis", "직전 같은 길이 기간"),
         **long_mode,

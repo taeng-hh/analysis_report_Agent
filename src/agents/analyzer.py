@@ -72,7 +72,8 @@ DRAFT_PROMPT = ChatPromptTemplate.from_messages([
      "아래 [작성 기준]을 모두 지키세요. {format_rule}, "
      "운영 제안은 [BL-09] 4요소(근거·액션·기대 효과·우선순위)를 따르고, "
      "판단 근거에는 섹션 ID를 다세요.\n"
-     "단, 리포트 맨 위의 기간 줄(리포트 기간·비교 기간)은 코드가 붙이므로 쓰지 말고 첫 섹션 제목(## 1.)부터 시작하세요.\n\n"
+     "단, 리포트 맨 위의 기간 줄(리포트 기간·비교 기간)은 코드가 붙이므로 쓰지 말고 첫 섹션 제목(## 1.)부터 시작하세요.\n"
+     "{extra_rule}\n"
      "[작성 기준]\n{guidelines}"),
     ("human",
      "요청: {request}\n\n분석 결과(JSON, 표는 columns/rows 형식):\n{analysis}\n\n"
@@ -81,46 +82,94 @@ DRAFT_PROMPT = ChatPromptTemplate.from_messages([
 
 
 _DATE_RANGE = re.compile(r"\d{4}-\d{2}-\d{2}\s*~\s*\d{4}-\d{2}-\d{2}")
+_PERIOD_LABEL = re.compile(r"^[\s>*_`-]*(기간|비교|비교 기준|비교 기간|제안 대상|제안 대상 기간|분석 기간)\s*[*_`]*\s*[:：]")  # '기간:', '**비교:**' 같은 줄
+
+# 비교 없는 장기 리포트(비교 기간 데이터 없음)일 때 초안 프롬프트에 붙이는 규칙
+NO_COMPARE_RULE = (
+    "이 리포트는 비교 기간 데이터가 없는 장기 리포트입니다 (분석 결과 compare_period 가 null). "
+    "비교 기간 대비 증감·비교 기간 값 병기·전기 대비 상승/하락 판정은 쓰지 말고(분석 결과에 '비교 기간 데이터 없음'으로 표시됨), "
+    "기간 안 구간 추이(trend: 흐름·전환점·일시 급등)와 기간 전체 수준 지표·교차분석을 근거로 판단해 "
+    "다음 기간 운영 제안을 쓰세요. 주의사항에 '비교 기간 데이터 없음 — 기간 안 구간 추이로만 판단'을 적으세요.\n")
+
+
+# 운영 제안 요청(제안 대상 기간이 있음)일 때 초안 프롬프트에 붙이는 규칙
+PLAN_RULE = (
+    "이 리포트는 {target} 운영 제안서입니다. 분석 결과의 기간({period})은 제안 대상 기간 직전의 실적이고, "
+    "제안 대상 기간({target})의 데이터는 아직 없습니다(분석에 쓰지 않음). "
+    "분석 섹션은 분석 기간 실적으로 쓰고, 운영 제안 섹션 제목은 '{target} 운영 제안'으로 하며 "
+    "모든 제안은 제안 대상 기간에 실행할 행동으로 쓰세요. 제안 대상 기간의 실적·수치를 예측하거나 지어내지 마세요. "
+    "요약의 최우선 제안도 제안 대상 기간 기준으로 쓰세요.\n")
+
+
+def target_text(target) -> str:
+    """(시작, 끝) → 'YYYY-MM-DD ~ YYYY-MM-DD'. 없으면 빈 문자열."""
+    return f"{target[0]} ~ {target[1]}" if target and target[0] else ""
+
+
+def _period_source(analysis: dict) -> dict:
+    return analysis if analysis.get("period") else analysis.get("internal", {})
+
+
+def no_compare(analysis: dict) -> bool:
+    """비교 없는 리포트인지 — 기간은 있는데 비교 기간이 None (장기 리포트만 가능, 수집 단계 plan_period 기준)."""
+    src = _period_source(analysis)
+    return bool(src.get("period")) and "compare_period" in src and src["compare_period"] is None
 
 
 def period_line(analysis: dict) -> str:
     """리포트 맨 위 기간 줄 ([BL-11] 표기, 장기 리포트는 [BL-14] 비교 기준 명시까지). 코드가 작성한다.
     예: '기간: 2026-11-30 ~ 2026-12-06 (비교: 2026-11-23 ~ 2026-11-29, 직전 같은 길이 기간)'
+        '기간: 2026-11-01 ~ 2026-11-30 (비교: 없음 — 비교 기간 데이터가 없어 기간 안 구간 추이로 판단)'
     기간 정보가 없으면 빈 문자열."""
-    src = analysis if analysis.get("period") else analysis.get("internal", {})
+    src = _period_source(analysis)
     period, compare, basis = src.get("period"), src.get("compare_period"), src.get("compare_basis")
     if not period:
         return ""
+    if no_compare(analysis):
+        return f"기간: {period} (비교: 없음 — 비교 기간 데이터가 없어 기간 안 구간 추이로 판단)"
     if not compare:
         return f"기간: {period}"
     return f"기간: {period} (비교: {compare}" + (f", {basis})" if basis else ")")
 
 
-def with_period_line(draft: str, analysis: dict) -> str:
-    """LLM 이 첫 '## ' 섹션 앞에 쓴 기간 줄(날짜 범위가 있는 줄)을 지우고 코드가 만든 기간 줄을 맨 위에 붙인다.
-    같은 기간이면 모델·회차와 상관없이 항상 같은 형식이 된다."""
+def with_period_line(draft: str, analysis: dict, target=None) -> str:
+    """LLM 이 첫 '## ' 섹션 앞에 쓴 기간·비교 줄(날짜 범위가 있거나 '기간:'·'비교:'로 시작하는 줄)을 지우고
+    코드가 만든 기간 줄을 맨 위에 붙인다. 같은 기간이면 모델·회차와 상관없이 항상 같은 형식이 된다."""
     line = period_line(analysis)
     if not line:
         return draft
+    if target_text(target):  # 운영 제안서: 제안 대상 기간을 맨 위에, 분석 기간은 그 아래
+        line = (f"제안 대상: {target_text(target)} 운영 제안 (아래 분석 기간 데이터 기준)\n\n"
+                + line.replace("기간: ", "분석 기간: ", 1))
     lines = draft.splitlines()
     first_section = next((i for i, l in enumerate(lines) if l.startswith("## ")), 0)
-    head = [l for l in lines[:first_section] if not _DATE_RANGE.search(l)]
+    head = [l for l in lines[:first_section] if not (_DATE_RANGE.search(l) or _PERIOD_LABEL.match(l))]
     body = "\n".join(head + lines[first_section:]).lstrip("\n")
     return f"{line}\n\n{body}"
 
 
-def write_draft(analysis: dict, request: str, feedback: list[str], mode: str = "weekly") -> str:
+def write_draft(analysis: dict, request: str, feedback: list[str], mode: str = "weekly", target=None) -> str:
+    """target: 운영 제안 대상 기간 (시작, 끝) — 운영 제안 요청일 때만. 분석 기간(analysis)은 그 직전 기간."""
     mode = mode if mode in FORMAT_RULE else "weekly"
     chain = DRAFT_PROMPT | get_llm()
+    extra = NO_COMPARE_RULE if no_compare(analysis) else ""
+    if target_text(target):
+        extra += PLAN_RULE.format(target=target_text(target), period=_period_source(analysis).get("period", ""))
     result = chain.invoke({
         "format_rule": FORMAT_RULE[mode],
+        "extra_rule": extra,
         "guidelines": load_guidelines(mode),
         "request": request,
         "analysis": to_prompt_json(analysis),  # 공백 제거 + 표 압축 (토큰 절감)
         "feedback": "\n".join(f"- {f}" for f in feedback) or "없음",
     })
     # Gemini 는 content 가 블록 목록일 수 있어 텍스트만 추출. 기간 줄은 코드가 붙인다.
-    return with_period_line(result.text, analysis)
+    return with_period_line(result.text, analysis, target)
+
+
+def target_of(state: ReportState):
+    """state 의 운영 제안 대상 기간 → (시작, 끝) 또는 None."""
+    return (state["target_start"], state["target_end"]) if state.get("target_start") else None
 
 
 def feedback_for_draft(state: ReportState) -> list[str]:
@@ -138,5 +187,5 @@ def feedback_for_draft(state: ReportState) -> list[str]:
 def analyze(state: ReportState) -> dict:
     analysis = compute_metrics(state)
     draft = write_draft(analysis, state.get("request", ""), feedback_for_draft(state),
-                        mode=state.get("report_mode", "weekly"))
+                        mode=state.get("report_mode", "weekly"), target=target_of(state))
     return {"analysis": analysis, "draft": draft}
