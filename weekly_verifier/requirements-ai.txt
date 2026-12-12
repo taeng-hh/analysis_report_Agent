@@ -1,0 +1,5 @@
+# Optional. The offline demo and unit tests use only the Python standard library.
+langchain-google-genai>=4.0
+langchain-anthropic>=1.0
+pydantic>=2.7
+python-dotenv>=1.0

@@ -1,0 +1,43 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>포켓트윈 · 보고서 검증 데모</title>
+<style>
+:root{color-scheme:light;--ink:#172631;--muted:#576974;--line:#dce4e8;--teal:#076b62}
+*{box-sizing:border-box}body{margin:0;background:#f4f7f8;color:var(--ink);font-family:"Malgun Gothic","맑은 고딕",sans-serif;line-height:1.65}
+main{max-width:1180px;margin:auto;padding:46px 26px}a{color:#075f8a;text-underline-offset:3px}
+.eyebrow{color:var(--teal);font-size:12px;font-weight:700;letter-spacing:.12em;margin:0 0 7px}h1{font-size:34px;line-height:1.3;margin:0 0 16px}h2{font-size:23px;margin:34px 0 14px}h3{font-size:20px;margin:0}h4{font-size:14px;margin:0 0 12px}
+.intro{max-width:780px;color:var(--muted)}.notice{padding:16px 20px;background:#e6f3ef;border-left:4px solid var(--teal);border-radius:5px;margin:22px 0}
+.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.step,.fact{padding:18px;background:#fff;border:1px solid var(--line);border-radius:12px}.step b{display:block;color:var(--teal)}.step small{color:var(--muted)}
+.facts{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:20px 0}.fact span{font-size:12px;color:var(--muted);display:block}.fact strong{display:block;font-size:21px;margin-top:7px}
+.case{background:#fff;border:1px solid var(--line);border-radius:14px;padding:24px;margin:20px 0;scroll-margin-top:20px}.case header{display:flex;justify-content:space-between;align-items:center;gap:15px}.case>p{color:var(--muted);font-size:14px}
+.badge{padding:6px 12px;border-radius:30px;font-size:12px;font-weight:bold;white-space:nowrap}.pass{background:#dff2e9;color:#126142}.revise{background:#fff0dc;color:#88460a}.need_data,.human_review{background:#e7ecff;color:#344ba4}
+.comparison{display:grid;grid-template-columns:1.1fr 1fr;gap:24px}.comparison section{min-width:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.8 "Malgun Gothic",sans-serif;background:#f5f7f8;border-radius:8px;padding:16px;max-height:390px;overflow:auto;margin:0}
+.findings{list-style:none;padding:0;margin:0}.findings li{padding:12px 0;border-bottom:1px solid var(--line)}.findings b,.findings span,.findings small{display:block}.findings b{font-size:12px;color:#a14d13}.findings small{color:var(--muted);margin-top:5px}.meta{font-size:12px;color:var(--muted)}
+nav{display:flex;gap:9px;flex-wrap:wrap;margin:20px 0}nav a{background:#fff;border:1px solid var(--line);padding:7px 13px;border-radius:25px;font-size:13px;text-decoration:none}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:10px;text-align:left;border-bottom:1px solid var(--line);overflow-wrap:anywhere}code{font-size:12px}details{background:#fff;padding:18px;border:1px solid var(--line);border-radius:10px;margin:16px 0}
+.command{overflow-wrap:anywhere;background:#172631;color:#e5f5ef;padding:14px;border-radius:8px;font:13px/1.7 Consolas,monospace}.footer{margin-top:30px;color:var(--muted);font-size:12px}
+@media(max-width:760px){main{padding:25px 15px}h1{font-size:28px}.steps,.facts{grid-template-columns:1fr 1fr}.comparison{grid-template-columns:1fr}.case{padding:18px}.case header{align-items:flex-start}pre{max-height:280px}.fact strong{font-size:18px}}
+</style></head><body><main>
+<p class="eyebrow">POCKETTWIN / VERIFIER MVP</p>
+<h1>AI 보고서, 어디가 틀렸는지 확인하기</h1>
+<p class="intro">이미 올라온 샘플 데이터를 직접 계산하고, 일부러 틀린 보고서와 비교합니다. 분석 담당자의 코드가 완성되기 전에도 검증 동작을 확인하는 독립 데모입니다.</p>
+<div class="notice"><b>실제 샘플 CSV로 실행한 코드 검사입니다.</b> 내부 실적은 가상 데이터입니다. 기본 실행은 API 키를 쓰지 않으며, 실제 AI의 문장·논리 검토와 분석 AI의 재작성은 실행하지 않습니다.</div>
+<div class="steps"><div class="step"><b>01 · 샘플 입력</b><small>GitHub의 결제·착용 기록</small></div><div class="step"><b>02 · 독립 계산</b><small>매출·순위를 코드로 집계</small></div><div class="step"><b>03 · 오류 검출</b><small>숫자·순위·출처·개인정보</small></div><div class="step"><b>04 · 운영자 확인</b><small>수정 전후를 보고 최종 판단</small></div></div>
+__FACTS__
+<p class="meta">분석 기간 __PERIOD__ · 비교 기간 __COMPARE__ · 실행 시각 __TIME__</p>
+<h2>먼저 이 두 사례를 비교하세요</h2>
+<p>여러 오류가 있는 초안을 검사한 뒤, 시연용 정답 템플릿으로 수정해 다시 검사했습니다.</p>
+<nav><a href="#combined">틀린 초안 보기</a><a href="#repaired">수정 후 보기</a><a href="#normal">정상 사례</a><a href="#missing_data">자료가 없을 때</a><a href="#source">데이터 출처</a></nav>
+__FEATURED__
+<h2>오류를 하나씩 넣은 검사 사례</h2>
+<p>기본 코드 검사 예상 결과: __MATCHED__ / __TOTAL__건 일치. 실제 AI 모드의 추가 판단은 이 기대값과 다를 수 있습니다.</p>
+__OTHERS__
+<h2>운영자 확인</h2>
+<p>수정 내용과 외부 원문을 확인한 뒤, 터미널에서 아래 명령을 실행하면 검토자 역할·시각·보고서 해시가 기록됩니다. 코드 검사 통과는 전체 AI 검증 통과와 다릅니다.</p>
+<div class="command">python run_demo.py approve --case repaired --decision approved --reviewer "운영 담당"</div>
+<p class="meta">실행 기록: <a href="events.jsonl">단계별 로그</a> · <a href="approvals.json">사람의 검토 기록</a> · <a href="bundle.json">전체 실행 결과</a></p>
+<details id="source"><summary><b>사용한 데이터와 기준값 확인</b></summary>
+<p><a href="__SOURCE__">팀 GitHub의 고정 커밋</a> · <a href="reference.json">독립 계산 기준값 전체</a></p>
+<p>환불을 매출에서 차감하고, 같은 사람의 반복 이용은 중복을 제거했습니다. 아래 행 수는 사용자 수나 보고서 수와 다릅니다.</p>
+<table><thead><tr><th>CSV</th><th>데이터 행 수</th><th>내용 해시</th></tr></thead><tbody>__FILE_ROWS__</tbody></table>
+<p class="meta">외부 URL은 팀 CSV의 목록과 대조했습니다. 외부 웹 원문의 사실 여부를 새로 검증한 것은 아닙니다.</p></details>
+<p class="footer">검사 범위: 지정된 숫자 표기·지표 표·인기 1위·URL·개인정보 패턴. 다른 문장과 복잡한 논리는 선택형 AI 검토와 운영자 확인이 필요합니다.</p>
+</main></body></html>
