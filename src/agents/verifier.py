@@ -3,6 +3,8 @@
 - verify: 초안을 검증하고 다음 경로(pass / revise / need_data) 결정
   need_data 이면 missing_data(내부/외부·항목·기간·이유)를 data_requests 로 넘겨 필요한 수집 노드만 다시 돈다
   1) Tool 사전 검사: 개인정보 패턴을 정규식으로 검출 (knowledge/verification_checklist.md [VC-05])
+  1-2) 정량 검증: 원본 CSV 를 독립 재계산해 분석 결과·초안 수치와 대조 (src/validation, LLM 호출 없음)
+       분석 결과 오류·검증 불가는 내부 재집계(need_data) 1회 후 운영자 검토, 원본 오류는 바로 운영자 검토
   2) RAG 조회: 검증 영역별로 기준 문서(VC + 인용된 BL 섹션)를 찾아 LLM 에 전달
   3) LLM 검증: 기준에 따라 route / feedback 결정 ([VC-06] 우선순위, [VC-07] 피드백 형식)
 - human_review: 재작성 한도(MAX_REVISIONS)까지 통과 못 하면 미해결 항목을 정리해 운영자에게 넘김
@@ -19,6 +21,8 @@ from src.config import get_llm
 from src.prompt_format import select_for_verify, to_prompt_json
 from src.rag import build_context, get_section, retrieve
 from src.state import ReportState
+from src.validation.quantitative import merge as merge_quantitative
+from src.validation.quantitative import run_for_state as run_quantitative
 
 
 class DataRequestOutput(BaseModel):
@@ -183,6 +187,10 @@ def verify(state: ReportState) -> dict:
         }
     draft_pii = detect_pii(draft)
 
+    # 1-2) 정량 검증: 원본 CSV 독립 재계산(A) ↔ analysis(B) ↔ 초안(C) — Python 만, LLM 호출 없음 (src/validation)
+    #      실패해도 아래 RAG·LLM 의미 검증은 그대로 수행하고, 결과는 마지막에 합친다
+    quant = run_quantitative(state)
+
     # 2) RAG 조회 + 3) LLM 검증
     # 토큰 절감: 초안에 언급된 표 행만 + 표 압축 + 공백 제거 (src/prompt_format.py)
     selected, note = select_for_verify(analysis, draft)
@@ -219,6 +227,9 @@ def verify(state: ReportState) -> dict:
         result["passed"] = False
         if result["route"] == "pass":
             result["route"] = "revise"
+
+    # 정량 검증 결과 통합 (개인정보 경고 다음 순서로 피드백, passed·route·missing_data 를 서로 맞춤)
+    result = merge_quantitative(result, quant, state, lead=len(draft_pii))
 
     return {"verification": result, "data_requests": result["missing_data"], "revision_count": revision_count}
 

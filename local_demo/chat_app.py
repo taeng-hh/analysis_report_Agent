@@ -19,6 +19,7 @@
 import json
 import re
 import sys
+import uuid
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -37,6 +38,7 @@ from pipeline import trace  # noqa: E402
 from pipeline.export import markdown_to_pdf  # noqa: E402
 from pipeline.security import ANSWER_RULE, REFUSAL, leaks_internal, restricted_topic  # noqa: E402
 from src.config import user_error_message  # noqa: E402
+from src.validation import followup as qv_followup  # noqa: E402  (후속 답변 정량 검증, LLM 호출 없음)
 
 HISTORY_TURNS = 8  # LLM 에 넘길 최근 대화 수
 
@@ -308,9 +310,14 @@ def handle_report(intent: Intent) -> dict:
     st.markdown(body)
     with st.spinner("다운로드 파일(MD·PDF) 준비 중…"):
         files = report_files(result["report"], (start, end))
+    last_check = (result.get("history") or [{}])[-1].get("quantitative") or {}
     st.session_state.report = {"text": body, "raw": result["report"], "status": result["status"],
                                "analysis": result["analysis"], "files": files, "period": (start, end),
-                               "compare": compare, "mode": plan.mode, "target": target}
+                               "compare": compare, "mode": plan.mode, "target": target,
+                               # 후속 질문 정량 검증용: 리포트 ID + 검증 Agent 가 만든 공개용 기준값(5명 미만 가림)
+                               "id": uuid.uuid4().hex, "basis": plan.compare_basis,
+                               "qv_snapshot": last_check.get("reference")}
+    st.session_state.qv_cache = {}  # 새 리포트 → 이전 리포트 기준값 재사용 금지
     return {"role": "assistant", "content": body, "kind": "report", "status": result["status"], "files": files}
 
 
@@ -321,7 +328,32 @@ def handle_followup() -> dict:
         report=report["text"] if report else "(아직 생성된 리포트 없음 — [분석 결과]만 근거로 답변)",
         analysis=json.dumps(analysis, ensure_ascii=False, separators=(",", ":"), default=str),
         security_rule=ANSWER_RULE, **_period_vars())
-    return checked_answer(system)
+    return checked_answer(system, validate=validate_followup)
+
+
+# 상대 표현('이번 주', '지난달' 등)은 대화 중인 리포트 기간을 가리키는 것으로 본다. 명시한 다른 기간만 새로 계산
+_EXPLICIT_PERIOD = ("날짜 지정", "주차", "한 달", "분기")
+
+
+def validate_followup(answer: str) -> str:
+    """후속 답변의 서비스 실적 수치를 원본 CSV 독립 재계산 값과 대조 (src/validation/followup.py).
+    수치가 없거나 정의·설명형 답변이면 그대로 둔다. 세션별 캐시(st.session_state.qv_cache)는 공개용 기준값만 담는다."""
+    question = st.session_state.messages[-1]["content"]
+    report = st.session_state.report
+    if report:
+        ctx = qv_followup.FollowupContext(report.get("id", "report"), report["period"], report.get("basis", "previous"),
+                                          report.get("target"), report.get("qv_snapshot"))
+    else:
+        ctx = qv_followup.FollowupContext("base", latest_full_week())
+    parsed = parse_period_text(question)
+    q_period = parsed[:2] if parsed and any(k in parsed[2] for k in _EXPLICIT_PERIOD) else None
+    q_basis = parse_compare_basis(question)
+    result = qv_followup.verify_answer(answer, question, ctx, st.session_state.setdefault("qv_cache", {}),
+                                       question_period=q_period, question_basis=q_basis)
+    if result.status != "skipped":
+        trace.setup(run_demo.OUT)
+        trace.log(f"[후속 정량 검증] {result.log_line()}")
+    return result.text
 
 
 def handle_chat() -> dict:
@@ -329,13 +361,17 @@ def handle_chat() -> dict:
     return checked_answer(system)
 
 
-def checked_answer(system: str) -> dict:
+def checked_answer(system: str, validate=None) -> dict:
     """답변을 끝까지 받은 뒤 화면에 낸다. 보안 질문 차단 3) 내부 식별자가 섞였으면 보여주지 않고 거절 문구로 교체.
-    (스트리밍으로 바로 보여주면 검사 전에 내용이 화면에 나가므로 모아서 검사한다)"""
+    (스트리밍으로 바로 보여주면 검사 전에 내용이 화면에 나가므로 모아서 검사한다)
+    validate: 후속 질문이면 화면에 내기 전에 수치를 정량 검증한다 (틀린 수치가 먼저 보이지 않게)."""
     with st.spinner("답변 작성 중…"):
         text = "".join(stream_answer(system, st.session_state.messages))
     if leak := leaks_internal(text):
         return handle_restricted(f"답변 검사 — 내부 식별자 '{leak}' 포함")
+    if validate:
+        with st.spinner("답변 수치 확인 중…"):
+            text = validate(text)
     st.markdown(text)
     return {"role": "assistant", "content": text}
 

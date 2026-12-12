@@ -33,6 +33,10 @@ class VerificationResult(TypedDict, total=False):
     route: Literal["pass", "revise", "need_data"]
     feedback: list[str]
     missing_data: list[DataRequest]           # route=need_data 일 때 필요한 데이터
+    # 정량 검증(src/validation) 요약: status·대조 수·문제 위치 + 공개용 기준값(5명 미만은 masked, 사용자 ID 없음)
+    quantitative: dict
+    # 정량 검증이 재작성으로 풀 수 없는 문제(원본 오류·같은 분석 오류 반복)를 찾으면 True → human_review 로 보냄
+    needs_human_review: bool
 
 
 class ReportState(TypedDict, total=False):

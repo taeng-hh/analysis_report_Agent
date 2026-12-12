@@ -233,6 +233,10 @@ def build_demo_graph(history: list[dict]):
         nxt = route_after_verify({**state, **result})
         log(f"[검증] 결과 — route={v['route']}, passed={v['passed']}, 피드백 {len(v['feedback'])}건 "
             f"→ 다음 경로={nxt} (revision_count={result['revision_count']}, MAX_REVISIONS={MAX_REVISIONS})")
+        q = v.get("quantitative") or {}
+        log(f"[검증] 정량 검증 — status={q.get('status')}, 대조 {q.get('checked')}건 / 일치 {q.get('matched')}건 / "
+            f"문제 {q.get('failed')}건 / 검증 불가 {q.get('unverifiable')}건"
+            + (" → 운영자 검토로 보냄" if v.get("needs_human_review") else ""))
         for r in v.get("missing_data", []):
             log(f"[검증] need_data 요청 — [{r.get('source')}] {r.get('item')} / 기간={r.get('period') or '-'} "
                 f"/ 이유={r.get('reason')}")

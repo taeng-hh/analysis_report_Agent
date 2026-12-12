@@ -10,6 +10,7 @@ START ───┤                    ├→ analyze → verify ─┬─ pass �
 need_data 일 때 검증 결과의 missing_data(source=internal/external)로 다시 돌릴 수집 노드를 고른다.
 source 가 비어 있으면 둘 다 다시 수집한다. 수집이 끝나면 analyze 로 돌아간다.
 검증을 MAX_REVISIONS 번 해도 통과하지 못하면 human_review 로 보내 운영자에게 넘긴다.
+정량 검증(src/validation)이 verification.needs_human_review 를 표시하면(원본 오류, 같은 분석 오류 반복) 바로 human_review.
 """
 from langgraph.graph import END, START, StateGraph
 
@@ -29,6 +30,8 @@ def route_after_verify(state: ReportState) -> str | list[str]:
     route = state["verification"]["route"]
     if route == "pass":
         return "pass"
+    if state["verification"].get("needs_human_review"):
+        return "human_review"  # 정량 검증: 원본 오류·같은 분석 오류 반복 → 재작성해도 해결 안 됨, 운영자에게 넘김
     if state.get("revision_count", 0) >= MAX_REVISIONS:
         return "human_review"  # 반복 한도까지 재작성해도 통과 못 함 → 운영자에게 넘김
     if route != "need_data":
