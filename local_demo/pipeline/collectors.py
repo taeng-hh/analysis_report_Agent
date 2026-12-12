@@ -311,8 +311,15 @@ def _in(series: pd.Series, period: tuple[date, date]) -> pd.Series:
     return (d >= period[0].isoformat()) & (d <= period[1].isoformat())
 
 
-def _count(n: int) -> int | str:
-    return n if n == 0 or n >= MIN_CELL else "5명 미만"
+MASKED = "5명 미만"  # [VC-05-3] 사람 수가 1~4명인 칸에 숫자 대신 넣는 값
+
+
+def _count(n: int | str) -> int | str:
+    """사람 수 → 0 또는 MIN_CELL 이상이면 그대로, 1~4명이면 '5명 미만' (이미 가린 값은 그대로).
+    사람 수가 들어가는 칸은 모두 수집 단계에서 이 함수를 거친다 — 이후 단계(LLM 포함)는 실제 소수 인원을 보지 못한다."""
+    if not isinstance(n, int):
+        return n
+    return n if n == 0 or n >= MIN_CELL else MASKED
 
 
 def _payment_block(pay: pd.DataFrame, sessions: pd.DataFrame, period) -> dict:
@@ -325,8 +332,8 @@ def _payment_block(pay: pd.DataFrame, sessions: pd.DataFrame, period) -> dict:
         "refund_amount": int(refund["amount"].sum()),
         "refund_count": int(len(refund)),
         "payment_count": int(len(done)),
-        "paying_users": int(done["user_id"].nunique()),
-        "active_users": int(active),
+        "paying_users": _count(int(done["user_id"].nunique())),
+        "active_users": _count(int(active)),
         "top1_user_revenue_share_pct": round(by_user.max() / by_user.sum() * 100, 1) if len(by_user) else 0.0,
         "revenue_by_product_type": {k: int(v) for k, v in done.groupby("product_type")["amount"].sum().items()},
     }
@@ -385,17 +392,17 @@ def collect_internal(state) -> dict:
         for key, period in (("this", PERIOD), ("compare", COMPARE)):
             w = logs[(logs.item_id == it.item_id) & _in(logs["worn_at"], period)]
             row[f"wear_count_{key}"] = int(len(w))
-            row[f"wear_users_{key}"] = int(w["user_id"].nunique())
+            row[f"wear_users_{key}"] = _count(int(w["user_id"].nunique()))
         owners = inv[(inv.item_id == it.item_id) & (inv.acquired_date <= PERIOD[1].isoformat())]
-        row["owners"] = int(owners["user_id"].nunique())
+        row["owners"] = _count(int(owners["user_id"].nunique()))
         rel = date.fromisoformat(it.release_date)
         if 0 <= (PERIOD[0] - rel).days <= 14 or rel >= PERIOD[0]:
             end = min(rel.toordinal() + 6, PERIOD[1].toordinal())
             w7 = logs[(logs.item_id == it.item_id) & _in(logs["worn_at"], (rel, date.fromordinal(end)))]
-            row["new_item_7day_wear_users"] = int(w7["user_id"].nunique())
+            row["new_item_7day_wear_users"] = _count(int(w7["user_id"].nunique()))
             row["new_item_days_observed"] = end - rel.toordinal() + 1
         if buckets:
-            row["wear_users_by_bucket"] = [int(b.get(it.item_id, 0)) for b in wear_by_bucket]
+            row["wear_users_by_bucket"] = [_count(int(b.get(it.item_id, 0))) for b in wear_by_bucket]
         item_rows.append(row)
 
     # 사용자 세그먼트 (가입 경과일·마지막 접속 경과일 — 단일 기준으로만 나눔, [VC-05-4])
@@ -429,7 +436,7 @@ def collect_internal(state) -> dict:
         return out
 
     user_segments = {
-        "total_registered_users": int(len(u)),
+        "total_registered_users": _count(int(len(u))),
         # 신규(14일 이내) 결제자는 5명 미만이라 단독 구간이면 전체-나머지로 역산됨([VC-05-5]) → 90일 이하로 합침
         "by_play_tenure": seg("tenure", [-1, 90, 365, 10_000], ["90일 이하(신규 포함)", "91~365일", "1년 초과"]),
         "new_users_within_14days": _count(int((u.tenure <= 14).sum())),

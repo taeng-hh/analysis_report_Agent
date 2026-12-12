@@ -6,7 +6,9 @@
 기준 문서: knowledge/baseline.md 의 작성 기준 섹션(DRAFT_SECTIONS)을 프롬프트에 항상 넣어,
 검증 단계와 같은 기준으로 첫 초안부터 작성합니다 (형식 문제로 인한 revise 반복 감소).
 리포트 모드(state.report_mode): weekly 는 [BL-11] 주간 형식, long(기간 14일 이상)은 [BL-14] 장기 형식.
+리포트 맨 위 기간 줄은 LLM 이 아니라 코드(with_period_line)가 붙인다 — 모델·회차가 달라도 형식이 같게.
 """
+import re
 from functools import lru_cache
 
 from langchain_core.prompts import ChatPromptTemplate
@@ -69,12 +71,42 @@ DRAFT_PROMPT = ChatPromptTemplate.from_messages([
      "데이터에 없는 내용은 추측하지 마세요.\n\n"
      "아래 [작성 기준]을 모두 지키세요. {format_rule}, "
      "운영 제안은 [BL-09] 4요소(근거·액션·기대 효과·우선순위)를 따르고, "
-     "판단 근거에는 섹션 ID를 다세요.\n\n"
+     "판단 근거에는 섹션 ID를 다세요.\n"
+     "단, 리포트 맨 위의 기간 줄(리포트 기간·비교 기간)은 코드가 붙이므로 쓰지 말고 첫 섹션 제목(## 1.)부터 시작하세요.\n\n"
      "[작성 기준]\n{guidelines}"),
     ("human",
      "요청: {request}\n\n분석 결과(JSON, 표는 columns/rows 형식):\n{analysis}\n\n"
      "이전 검증 피드백(있으면 반영):\n{feedback}"),
 ])
+
+
+_DATE_RANGE = re.compile(r"\d{4}-\d{2}-\d{2}\s*~\s*\d{4}-\d{2}-\d{2}")
+
+
+def period_line(analysis: dict) -> str:
+    """리포트 맨 위 기간 줄 ([BL-11] 표기, 장기 리포트는 [BL-14] 비교 기준 명시까지). 코드가 작성한다.
+    예: '기간: 2026-11-30 ~ 2026-12-06 (비교: 2026-11-23 ~ 2026-11-29, 직전 같은 길이 기간)'
+    기간 정보가 없으면 빈 문자열."""
+    src = analysis if analysis.get("period") else analysis.get("internal", {})
+    period, compare, basis = src.get("period"), src.get("compare_period"), src.get("compare_basis")
+    if not period:
+        return ""
+    if not compare:
+        return f"기간: {period}"
+    return f"기간: {period} (비교: {compare}" + (f", {basis})" if basis else ")")
+
+
+def with_period_line(draft: str, analysis: dict) -> str:
+    """LLM 이 첫 '## ' 섹션 앞에 쓴 기간 줄(날짜 범위가 있는 줄)을 지우고 코드가 만든 기간 줄을 맨 위에 붙인다.
+    같은 기간이면 모델·회차와 상관없이 항상 같은 형식이 된다."""
+    line = period_line(analysis)
+    if not line:
+        return draft
+    lines = draft.splitlines()
+    first_section = next((i for i, l in enumerate(lines) if l.startswith("## ")), 0)
+    head = [l for l in lines[:first_section] if not _DATE_RANGE.search(l)]
+    body = "\n".join(head + lines[first_section:]).lstrip("\n")
+    return f"{line}\n\n{body}"
 
 
 def write_draft(analysis: dict, request: str, feedback: list[str], mode: str = "weekly") -> str:
@@ -87,7 +119,8 @@ def write_draft(analysis: dict, request: str, feedback: list[str], mode: str = "
         "analysis": to_prompt_json(analysis),  # 공백 제거 + 표 압축 (토큰 절감)
         "feedback": "\n".join(f"- {f}" for f in feedback) or "없음",
     })
-    return result.text  # Gemini 는 content 가 블록 목록일 수 있어 텍스트만 추출
+    # Gemini 는 content 가 블록 목록일 수 있어 텍스트만 추출. 기간 줄은 코드가 붙인다.
+    return with_period_line(result.text, analysis)
 
 
 def feedback_for_draft(state: ReportState) -> list[str]:

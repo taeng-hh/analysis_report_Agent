@@ -20,14 +20,38 @@ SPIKE_RATIO = 1.5        # 한 구간이 나머지 구간 중앙값의 1.5배 �
 WEEK_AVG_METRICS = ("총매출(원)", "결제 건수(건)", "환불 건수(건)", "환불 금액(원)")  # 주 평균 병기 대상
 
 
+# 사람 수가 1~4명이면 수집 단계(collectors._count)에서 '5명 미만'으로 가려져 들어온다 ([VC-05-3]).
+# 가린 값으로는 증감률·비율을 계산하지 않는다 (비율에서 소수 인원이 역산되므로, [VC-05-5]).
+MASKED_RATE = "산출 불가(5명 미만 포함)"
+MASKED_VALUE = "비공개(5명 미만)"
+MASKED_SORT = 4.5  # 인기 순위 정렬·평균용 대표값 (가린 값은 실제 1~4명 → 5명 이상인 값보다 아래로)
+MASKED_LOW = 1     # 비인기(착용률 낮은 순) 정렬용 하한 — 착용자가 매우 적은 아이템이 비인기 목록에서 빠지지 않게
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
 def pct_change(cur, prev):
+    if not (_num(cur) and _num(prev)):
+        return MASKED_RATE
     if not prev:
         return "비교 불가(전 기간 0)"
     return round((cur - prev) / prev * 100, 1)
 
 
-def _num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+def _fmt_rate(rate) -> str:
+    """증감률 → '+12.3%' (계산 불가 사유 문자열은 그대로)."""
+    return rate if isinstance(rate, str) else f"{rate:+.1f}%"
+
+
+def _at_least(v, n) -> bool:
+    """사람 수 v 가 n 이상인지. 가린 값('5명 미만')은 기준 미달로 본다."""
+    return _num(v) and v >= n
+
+
+def _sort_val(v) -> float:
+    return v if _num(v) else MASKED_SORT
 
 
 def classify_trend(values: list, labels: list[str]) -> dict:
@@ -105,27 +129,32 @@ def _long_rising(items: list[dict], trend: dict) -> tuple[list, list]:
     rising, near = [], []
     for r in items:
         first, last = r["wear_users_by_bucket"][a], r["wear_users_by_bucket"][b]
-        if first < 30:
+        if not _at_least(first, 30):
             continue                                                                    # BL-05-9 (구간 값)
         rate = pct_change(last, first)
         row = {"아이템": r["name"], f"{rows[a]['구간']}(명)": first, f"{rows[b]['구간']}(명)": last,
-               "증감": f"{rate:+.1f}%"}
-        if rate >= 50 and last >= 100:
+               "증감": _fmt_rate(rate)}
+        if _num(rate) and rate >= 50 and _at_least(last, 100):
             rising.append(row)
-        elif rate >= 30:
+        elif _num(rate) and rate >= 30:
             near.append(row)
     return rising, near
 
 
 def _pay_metrics(b: dict) -> dict:
     revenue = b["gross_revenue"] - b["refund_amount"]                       # BL-03-1
+    payers, active = b["paying_users"], b["active_users"]
+    # 결제 사용자 수가 가려졌으면 ARPPU(1인당 매출)·전환율도 숨긴다 (소수 인원의 값이 드러나므로)
+    arppu = (round(revenue / payers) if payers else 0) if _num(payers) else MASKED_VALUE
+    conversion = ((round(payers / active * 100, 1) if active else 0) if _num(payers) and _num(active)
+                  else MASKED_RATE)
     return {
         "총매출(원)": revenue,
         "결제 건수(건)": b["payment_count"],                                  # BL-03-2
-        "결제 사용자 수(명)": b["paying_users"],                               # BL-03-3
-        "ARPPU(원)": round(revenue / b["paying_users"]) if b["paying_users"] else 0,   # BL-03-4
-        "활성 사용자 수(명)": b["active_users"],
-        "결제 전환율(%)": round(b["paying_users"] / b["active_users"] * 100, 1) if b["active_users"] else 0,  # BL-03-5
+        "결제 사용자 수(명)": payers,                                          # BL-03-3
+        "ARPPU(원)": arppu,                                                   # BL-03-4
+        "활성 사용자 수(명)": active,
+        "결제 전환율(%)": conversion,                                          # BL-03-5
         "환불 건수(건)": b["refund_count"],
         "환불 금액(원)": b["refund_amount"],
     }
@@ -157,16 +186,16 @@ def compute_metrics(state) -> dict:
         if mode == "long" and k in WEEK_AVG_METRICS:                                    # BL-14 주 평균
             row["주 평균(이번)"], row["주 평균(비교)"] = round(cur[k] / weeks), round(prev[k] / weeks)
         if k == "결제 전환율(%)":
-            row["증감"] = f"{cur[k] - prev[k]:+.1f}%p"
+            row["증감"] = f"{cur[k] - prev[k]:+.1f}%p" if _num(cur[k]) and _num(prev[k]) else MASKED_RATE
         else:
-            r = pct_change(cur[k], prev[k])
-            row["증감"] = r if isinstance(r, str) else f"{r:+.1f}%"
-            if prev[k] < 30 and k.endswith("(명)"):
+            row["증감"] = _fmt_rate(pct_change(cur[k], prev[k]))
+            if k.endswith("(명)") and not _at_least(prev[k], 30):
                 row["비고"] = "표본 부족 (BL-05-9)"
         revenue_table.append(row)
 
     rev_rate = pct_change(cur["총매출(원)"], prev["총매출(원)"])
-    conv_diff = round(cur["결제 전환율(%)"] - prev["결제 전환율(%)"], 1)
+    conv_diff = (round(cur["결제 전환율(%)"] - prev["결제 전환율(%)"], 1)
+                 if _num(cur["결제 전환율(%)"]) and _num(prev["결제 전환율(%)"]) else MASKED_RATE)
     revenue_total = cur["총매출(원)"]
     product_share = {k: {"매출(원)": v, "비중(%)": round(v / revenue_total * 100, 1) if revenue_total else 0}
                      for k, v in ps["this"]["revenue_by_product_type"].items()}        # BL-03-7
@@ -178,7 +207,7 @@ def compute_metrics(state) -> dict:
     basic = [{"아이템": r["name"], "착용 사용자 수(명)": r["wear_users_this"], "전주(명)": r["wear_users_compare"]}
              for r in items if r["price"] == 0]
     ranked = sorted((r for r in items if r["price"] > 0),
-                    key=lambda r: (r["wear_users_this"], r["wear_count_this"]), reverse=True)
+                    key=lambda r: (_sort_val(r["wear_users_this"]), r["wear_count_this"]), reverse=True)
     top10 = [{"순위": i + 1, "아이템": r["name"], "카테고리": r["category"], "착용 사용자 수(명)": r["wear_users_this"],
               "전주 착용 사용자 수(명)": r["wear_users_compare"], "착용 횟수(회)": r["wear_count_this"]}
              for i, r in enumerate(ranked[:10])]                                        # BL-05-5
@@ -187,16 +216,18 @@ def compute_metrics(state) -> dict:
     rising = []
     for r in items:
         rate = pct_change(r["wear_users_this"], r["wear_users_compare"])
-        if r["wear_users_compare"] < 30:
+        if not _at_least(r["wear_users_compare"], 30):
             continue                                                                    # BL-05-9
-        if not isinstance(rate, str) and rate >= 50 and r["wear_users_this"] >= 100:
+        if _num(rate) and rate >= 50 and _at_least(r["wear_users_this"], 100):
             rising.append({"아이템": r["name"], "착용 사용자 수(명)": r["wear_users_this"],
                            "전주(명)": r["wear_users_compare"], "증감": f"{rate:+.1f}%"})   # BL-05-8
-    rising_near = [{"아이템": r["name"], "착용 사용자 수(명)": r["wear_users_this"], "전주(명)": r["wear_users_compare"],
-                    "증감": f"{pct_change(r['wear_users_this'], r['wear_users_compare']):+.1f}%"}
-                   for r in items if r["wear_users_compare"] >= 30 and r["name"] not in {x["아이템"] for x in rising}
-                   and isinstance(pct_change(r["wear_users_this"], r["wear_users_compare"]), float)
-                   and pct_change(r["wear_users_this"], r["wear_users_compare"]) >= 30]
+    rising_names = {x["아이템"] for x in rising}
+    rising_near = []
+    for r in items:
+        rate = pct_change(r["wear_users_this"], r["wear_users_compare"])
+        if _at_least(r["wear_users_compare"], 30) and r["name"] not in rising_names and _num(rate) and rate >= 30:
+            rising_near.append({"아이템": r["name"], "착용 사용자 수(명)": r["wear_users_this"],
+                                "전주(명)": r["wear_users_compare"], "증감": f"{rate:+.1f}%"})
     trend = None
     if mode == "long" and internal.get("trend"):
         # 장기 모드: 사람 수는 기간 합계가 아니라 구간 값으로 급상승 판정 (BL-14)
@@ -204,13 +235,17 @@ def compute_metrics(state) -> dict:
         trend = _long_trend(internal["trend"], internal["events"])
 
     start = p_start  # 리포트 기간 시작일
-    eligible = [r for r in items if (start - date.fromisoformat(r["release_date"])).days >= 30 and r["price"] > 0 and r["owners"] >= 5]
+    eligible = [r for r in items if (start - date.fromisoformat(r["release_date"])).days >= 30 and r["price"] > 0
+                and _at_least(r["owners"], 5)]
+    scored = []  # (정렬값, 아이템, 표시할 착용률) — 착용 사용자 수가 가려졌으면 착용률은 숨기고 정렬만 대표값으로
     for r in eligible:
-        r["_rate"] = round(r["wear_users_this"] / r["owners"] * 100, 1) if r["owners"] else 0.0  # BL-04-3
-    eligible.sort(key=lambda r: r["_rate"])
-    n_low = max(1, round(len(eligible) * 0.1))
+        w = r["wear_users_this"]
+        rate = round(w / r["owners"] * 100, 1) if _num(w) else MASKED_RATE                # BL-04-3
+        scored.append((rate if _num(w) else round(MASKED_LOW / r["owners"] * 100, 1), r, rate))
+    scored.sort(key=lambda t: t[0])
+    n_low = max(1, round(len(scored) * 0.1))
     unpopular = [{"아이템": r["name"], "보유 사용자 수(명)": r["owners"], "착용 사용자 수(명)": r["wear_users_this"],
-                  "보유 대비 착용률(%)": r["_rate"]} for r in eligible[:n_low]]          # BL-05-6
+                  "보유 대비 착용률(%)": rate} for _, r, rate in scored[:n_low]]          # BL-05-6
 
     new_items = [r for r in items if "new_item_7day_wear_users" in r]
     by_cat: dict[str, list] = {}
@@ -219,9 +254,11 @@ def compute_metrics(state) -> dict:
     new_rows = []
     for r in new_items:
         peers = by_cat[r["category"]]
-        avg = sum(peers) / len(peers)
-        verdict = ("성공 (BL-05-7)" if len(peers) > 1 and r["new_item_7day_wear_users"] >= 1.5 * avg
-                   else "비교 대상 없음(카테고리 내 신규 1개)" if len(peers) == 1 else "기준 미달")
+        avg = sum(_sort_val(v) for v in peers) / len(peers)
+        mine = r["new_item_7day_wear_users"]
+        verdict = ("비교 대상 없음(카테고리 내 신규 1개)" if len(peers) == 1
+                   else "판정 불가(착용 5명 미만)" if not _num(mine)
+                   else "성공 (BL-05-7)" if mine >= 1.5 * avg else "기준 미달")
         new_rows.append({"아이템": r["name"], "카테고리": r["category"], "출시일": r["release_date"],
                          "출시 후 착용 사용자 수(명)": r["new_item_7day_wear_users"],
                          "관측 일수": r["new_item_days_observed"], "판정": verdict})
@@ -308,9 +345,10 @@ def compute_metrics(state) -> dict:
             "revenue_change_pct": rev_rate,
             "revenue_judgement": _judge_revenue(rev_rate),
             "conversion_change_pp": conv_diff,
-            "conversion_judgement": "주목 (BL-05-4)" if abs(conv_diff) >= 1 else "변화 작음",
-            "decomposition": {"결제 사용자 수 증감": f"{pct_change(cur['결제 사용자 수(명)'], prev['결제 사용자 수(명)']):+.1f}%",
-                              "ARPPU 증감": f"{pct_change(cur['ARPPU(원)'], prev['ARPPU(원)']):+.1f}%"},
+            "conversion_judgement": (conv_diff if not _num(conv_diff)
+                                     else "주목 (BL-05-4)" if abs(conv_diff) >= 1 else "변화 작음"),
+            "decomposition": {"결제 사용자 수 증감": _fmt_rate(pct_change(cur['결제 사용자 수(명)'], prev['결제 사용자 수(명)'])),
+                              "ARPPU 증감": _fmt_rate(pct_change(cur['ARPPU(원)'], prev['ARPPU(원)']))},
             "product_type_share_this": product_share,
             "product_type_revenue_compare": product_share_prev,
             "package_sales": ps["package_sales"],
