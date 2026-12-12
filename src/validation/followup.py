@@ -35,10 +35,11 @@ PERIOD_LABEL = {"previous": "직전 같은 길이 기간", "yoy": "전년 동기
 
 
 def question_kind(question: str) -> str:
-    """definition(지표 정의·계산법) / numeric(수치 질문) / other(그 밖)."""
-    if DEFINITION_Q.search(question) and not re.search(r"얼마|몇", question):
-        return "definition"
-    return "numeric" if NUMERIC_Q.search(question) else "other"
+    """definition(지표 정의·계산법) / numeric(수치 질문) / other(그 밖).
+    지표명·동의어·조회 표현·비교 표현을 함께 보는 followup_query.plan_question 규칙을 쓴다
+    ('매출 알려줘', '결제 인원은?'도 numeric, '운영 제안 1번'처럼 숫자만 있는 질문은 other)."""
+    from src.validation.followup_query import question_kind as _kind
+    return _kind(question)
 
 
 @dataclass
@@ -156,8 +157,9 @@ def _facts(claims, snapshot: dict) -> list[str]:
 
 def verify_answer(answer: str, question: str, ctx: FollowupContext, cache: dict, question_period=None,
                   question_basis: str | None = None, loader=load_source, version_fn=data_version,
-                  names: dict | None = None) -> FollowupResult:
-    """후속 답변 검증 → 화면에 낼 텍스트와 결과. 어떤 예외도 '검증 통과'로 바꾸지 않는다."""
+                  names: dict | None = None, snapshot: dict | None = None) -> FollowupResult:
+    """후속 답변 검증 → 화면에 낼 텍스트와 결과. 어떤 예외도 '검증 통과'로 바꾸지 않는다.
+    snapshot: 답변 생성 전에 이미 조회한 기준값 (같은 질문에서 원본을 다시 읽지 않음)."""
     period = tuple(question_period) if question_period else ctx.period
     basis = question_basis or ctx.basis
     names = names if names is not None else item_names()
@@ -168,7 +170,10 @@ def verify_answer(answer: str, question: str, ctx: FollowupContext, cache: dict,
     if not markdown_claims(answer, pre_ctx, "answer"):
         return FollowupResult(answer, "skipped")  # 검증할 실적 수치 없음 — 기준값 계산 안 함
     try:
-        snapshot, reused, computed = get_snapshot(ctx, period, basis, cache, loader, version_fn)
+        if snapshot is not None:
+            reused, computed = True, False
+        else:
+            snapshot, reused, computed = get_snapshot(ctx, period, basis, cache, loader, version_fn)
         claims = markdown_claims(answer, extraction_context(snapshot), "answer")
         checked, matched, unver, findings = check_claims(claims, snapshot)
     except Exception:  # noqa: BLE001

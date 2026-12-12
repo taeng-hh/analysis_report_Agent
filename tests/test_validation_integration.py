@@ -288,6 +288,8 @@ class StreamlitTest(unittest.TestCase):
     def app(self):
         from streamlit.testing.v1 import AppTest
         from helpers import ROOT
+        import streamlit as st
+        st.cache_resource.clear()  # chat_app.get_llm 캐시 — 다른 테스트 클래스의 가짜 LLM 이 남지 않게
         at = AppTest.from_file(str(ROOT / "local_demo" / "chat_app.py"), default_timeout=120)
         at.run()
         return at
@@ -298,15 +300,22 @@ class StreamlitTest(unittest.TestCase):
         return at.session_state["messages"][-1]["content"]
 
     def test_followup_checked_before_display(self):
-        at = self.app()
-        out = self.say(at, "이번 주 총매출은 얼마야?", "followup", "이번 주 총매출은 950,000원입니다.")
-        self.assertIn("905,600원", out)
-        self.assertNotIn("950,000", out)
-        self.assertTrue(at.session_state["qv_cache"])
-        ok = self.say(at, "이번 주 총매출은 얼마야?", "followup", "이번 주 총매출은 905,600원입니다.")
-        self.assertEqual(ok, "이번 주 총매출은 905,600원입니다.")
-        at.sidebar.button[0].click().run()  # 53. 대화 초기화 → 검증 캐시도 정리
-        self.assertNotIn("qv_cache", at.session_state)
+        """LLM 이 답하는 후속 질문(원인 해석)의 틀린 수치는 화면에 내기 전에 가린다.
+        (변경: '이번 주'는 이제 리포트·기본 주가 아니라 오늘이 들어 있는 주 — 단순 조회는 확인 값으로 바로 답변)"""
+        with mock.patch.dict("os.environ", {"DEMO_TODAY": "2026-12-13"}):
+            at = self.app()
+            out = self.say(at, "이번 기간 매출이 왜 늘었어?", "followup",
+                           "이번 기간 총매출은 950,000원으로 늘었고, 시즌 수요와 관련 있을 가능성이 있습니다.")
+            self.assertNotIn("950,000", out)
+            self.assertIn("[확인 필요]", out)
+            self.assertIn("905,600원", out)          # 기본 주(2026-11-30 ~ 12-06) 확인 값
+            self.assertTrue(at.session_state["qv_cache"])
+            direct = self.say(at, "이번 주 총매출은 얼마야?", "followup", "이 답변은 쓰이지 않아야 함 999,999원")
+            self.assertIn("708,300원", direct)       # 2026-12-07 ~ 12-11 부분 집계 (12-12·13 미제공)
+            self.assertNotIn("999,999", direct)
+            at.sidebar.button[0].click().run()  # 53. 대화 초기화 → 검증 캐시·후속 문맥도 정리
+            self.assertNotIn("qv_cache", at.session_state)
+            self.assertNotIn("followup_ctx", at.session_state)
 
     def test_chat_not_validated(self):
         at = self.app()

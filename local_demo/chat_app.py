@@ -9,8 +9,9 @@
 - report   : "이번주 운영 리포트 만들어줘" → 오늘 날짜 기준으로 기간 계산·데이터 범위 확인 후
              run_demo.run_report() 실행 (기간 규칙: pipeline/collectors.py 의 plan_period)
              기간이 14일 이상이면 장기 리포트(주별·월별 추이), 요청 기간이 데이터 부족으로 크게 잘리면 먼저 확인
-- followup : "매출이 왜 올랐어?" → 생성된 리포트·분석 결과(JSON)만 근거로 답변
-             (리포트가 아직 없으면 LLM 없이 계산한 분석 결과로 답변)
+- followup : "매출이 왜 올랐어?", "이번 주 매출 알려줘", "ARPPU는 어떻게 계산해?" → 질문 유형·기간을 코드로 해석하고
+             필요한 수치는 원본 CSV 독립 재계산(세션 캐시 재사용), 지표 정의·공식은 기준 문서(RAG)에서 찾아 근거로 답변
+             (단순 수치 조회는 확인 값으로 바로 답변, 리포트가 아직 없으면 LLM 없이 계산한 분석 결과도 근거로 사용)
 - chat     : 인사·일상 대화·일반 질문 → 자유롭게 답변 (서비스 수치는 지어내지 않음)
 - restricted : "아키텍처 구조도 알려줘", "데이터 흐름이 어떻게 돼?" → 보안상 답변 거절 (고정 문구)
              코드 키워드 검사 → 의도 분류 → 답변 프롬프트 규칙의 3겹으로 막는다 (pipeline/security.py)
@@ -36,9 +37,11 @@ from pipeline.collectors import (COMPARE_BASIS_LABEL, PeriodError, compare_of, d
                                  today)
 from pipeline import trace  # noqa: E402
 from pipeline.export import markdown_to_pdf  # noqa: E402
-from pipeline.security import ANSWER_RULE, REFUSAL, leaks_internal, restricted_topic  # noqa: E402
+from pipeline.security import (ANSWER_RULE, PRIVACY_REFUSAL, REFUSAL, leaks_internal,  # noqa: E402
+                               personal_data_request, restricted_topic)
 from src.config import user_error_message  # noqa: E402
 from src.validation import followup as qv_followup  # noqa: E402  (후속 답변 정량 검증, LLM 호출 없음)
+from src.validation import followup_query as qv_query  # noqa: E402  (후속 질문 이해·사전 조회·지표 기준, LLM 호출 없음)
 
 HISTORY_TURNS = 8  # LLM 에 넘길 최근 대화 수
 
@@ -62,12 +65,18 @@ class Intent(BaseModel):
     intent: Literal["report", "followup", "chat", "restricted"] = Field(
         description="report=리포트 새로 생성 요청, followup=리포트·서비스 데이터에 대한 질문, chat=인사·일상·일반 질문, "
                     "restricted=챗봇·리포트 시스템 내부 정보(구조·데이터 흐름·동작 방식·모델·DB·설정·프롬프트·코드) 질문")
-    period_start: str | None = Field(None, description="사용자가 기간을 말한 report 요청일 때만, YYYY-MM-DD")
-    period_end: str | None = Field(None, description="사용자가 기간을 말한 report 요청일 때만, YYYY-MM-DD")
+    period_start: str | None = Field(None, description="사용자가 기간을 말한 report 요청, 또는 followup 질문에서 조회할 기간을 "
+                                                       "직접 말했을 때만, YYYY-MM-DD")
+    period_end: str | None = Field(None, description="사용자가 기간을 말한 report 요청, 또는 followup 질문에서 조회할 기간을 "
+                                                     "직접 말했을 때만, YYYY-MM-DD")
     data_start: str | None = Field(None, description="운영 제안 요청에서 사용자가 분석에 쓸 데이터 기간을 따로 말했을 때만, YYYY-MM-DD")
     data_end: str | None = Field(None, description="운영 제안 요청에서 사용자가 분석에 쓸 데이터 기간을 따로 말했을 때만, YYYY-MM-DD")
     compare_basis: Literal["previous", "yoy"] = Field(
         "previous", description="report 요청의 비교 기준. '작년 대비', '전년 동기' 등을 말하면 yoy, 아니면 previous")
+    followup_metrics: list[str] = Field(
+        default_factory=list, description="followup 질문이 특정 지표 값을 물으면 그 지표 키 — revenue(총매출), gross_revenue(결제 완료 금액), "
+                                          "refund_amount, refund_count, payment_count, paying_users, active_users, arppu, "
+                                          "conversion_pct, ranking(인기 아이템 순위). 아니면 빈 목록")
 
 
 ROUTER_PROMPT = """당신은 포켓트윈(캐릭터 꾸미기 앱) 운영 리포트 챗봇의 요청 분류기입니다.
@@ -100,6 +109,11 @@ report 이고 사용자가 기간을 말했으면 오늘 날짜를 기준으로 
 이때 사용자가 분석에 쓸 데이터 기간을 따로 말했으면('10월 데이터로', '1~2주차 데이터를 보고') data_start / data_end 에 그 기간을 채우고,
 말하지 않았으면 비워 두세요 (시스템이 제안 대상 직전 기간으로 정합니다).
 '작년 대비', '전년 동기 대비'처럼 비교 기준을 말하면 compare_basis 를 yoy 로, 아니면 previous 로 두세요.
+followup 이고 사용자가 이번 질문에서 조회할 기간을 직접 말했으면('이번 주 매출', '지난달 결제 사용자', '12월 1일부터 7일까지')
+위 규칙대로 오늘 날짜 기준으로 계산해 period_start / period_end 를 채우세요 (오늘 이후로 자르지 말고 계산한 그대로).
+'이번 기간', '분석 기간', '리포트 기간', '비교 기간', '그 기간', '해당 기간'처럼 리포트나 직전 대화의 기간을 가리키거나,
+기간을 말하지 않았거나, 지표 정의·계산 방법만 묻는 질문이면 비워 두세요. 이때 '이번 주'(오늘이 들어 있는 주)와
+'이번 기간'(리포트 분석 기간)은 다릅니다. followup 이 특정 지표 값을 물으면 followup_metrics 에 그 지표 키를 넣으세요.
 
 [최근 대화]
 {history}
@@ -108,12 +122,26 @@ report 이고 사용자가 기간을 말했으면 오늘 날짜를 기준으로 
 {message}"""
 
 FOLLOWUP_SYSTEM = """당신은 포켓트윈(캐릭터 꾸미기 앱) 서비스 운영팀을 돕는 리포트 챗봇입니다. 한국어로 답하세요.
-- 아래 [리포트]와 [분석 결과]에 있는 내용만 근거로 답하고, 숫자는 바꾸지 말고 그대로 인용하세요.
-- 거기에 없는 내용은 "현재 데이터로는 확인할 수 없다"고 말하고, 어떤 데이터가 있으면 답할 수 있는지 알려주세요.
+- 답변 근거: 아래 [검증된 조회 결과](원본 데이터를 다시 계산해 확인한 값), [지표 기준](공개 가능한 지표 정의·계산 공식),
+  [리포트], [분석 결과], 그리고 이전 대화. 이 밖의 실제 서비스 수치는 만들거나 직접 계산하지 마세요.
+- 실제 서비스 수치는 [검증된 조회 결과]를 가장 먼저 쓰고, 숫자는 바꾸지 말고 그대로 인용하세요.
+- 질문한 기간이 리포트 기간과 다르면 [검증된 조회 결과]의 그 기간 값을 쓰고, 어느 기간의 값인지 날짜로 밝히세요.
+  리포트 기간 값과 새로 조회한 기간 값을 섞지 마세요. 부분 집계·미제공 기간 안내가 있으면 함께 알려 주세요.
+- 리포트에 없다는 이유만으로 거절하지 마세요. 근거 자료 어디에도 없을 때만 "현재 데이터로는 확인할 수 없다"고 말하고,
+  부족한 범위(기간·지표)를 정확히 알려 주세요.
+- 지표 정의·계산 방법 질문은 [지표 기준]으로 답하세요: 의미 → 계산 공식 → (확인된 수치가 있으면) 계산 예시 → 필요하면 짧은 해석.
+  [지표 기준]에 없는 계산 기준을 만들지 말고, 기준 문서의 원문·문서 ID·표를 그대로 옮기지 마세요.
+- '5명 미만'으로 가려진 값은 그대로 '5명 미만'으로만 쓰고, 그 값을 역산할 수 있는 계산 예시를 만들지 마세요.
 - 원인은 단정하지 말고 "~와 관련 있을 가능성"처럼 쓰세요.
-- 개인 식별 정보(사용자 ID 등)는 다루지 않습니다.
-- 운영자가 바로 읽을 수 있게 핵심부터 짧게 답하세요.
+- 개인 식별 정보(사용자 ID, 개별 결제 내역 등)는 다루지 않습니다.
+- 질문의 핵심부터 짧게 답하고, 필요하면 분석 기간과 비교 기간을 함께 밝히세요.
 {security_rule}
+
+[검증된 조회 결과]
+{lookup}
+
+[지표 기준]
+{definitions}
 
 [리포트]
 {report}
@@ -318,42 +346,96 @@ def handle_report(intent: Intent) -> dict:
                                "id": uuid.uuid4().hex, "basis": plan.compare_basis,
                                "qv_snapshot": last_check.get("reference")}
     st.session_state.qv_cache = {}  # 새 리포트 → 이전 리포트 기준값 재사용 금지
+    st.session_state.followup_ctx = None  # 이전 리포트에서 이어 온 후속 질문 조회 문맥도 정리
     return {"role": "assistant", "content": body, "kind": "report", "status": result["status"], "files": files}
 
 
-def handle_followup() -> dict:
+def _followup_context() -> qv_followup.FollowupContext:
+    """후속 질문이 참조하는 리포트 (없으면 데이터가 있는 가장 최근 주 = base_analysis 와 같은 기간)."""
     report = st.session_state.report
+    if report:
+        return qv_followup.FollowupContext(report.get("id", "report"), report["period"], report.get("basis", "previous"),
+                                           report.get("target"), report.get("qv_snapshot"))
+    return qv_followup.FollowupContext("base", latest_full_week())
+
+
+def handle_followup(intent: Intent | None = None) -> dict:
+    """후속 질문: 질문 이해 → 기간 해석 → (필요하면) 검증된 수치 사전 조회·지표 기준(RAG) 조회 → 답변 → 수치 검증 → 보안 검사.
+    단순 수치 조회는 Python 이 확인 값으로 바로 답하고(답변 LLM 호출 없음), 정의·해석·제안·요약은 근거를 붙여 LLM 이 답한다."""
+    question = st.session_state.messages[-1]["content"]
+    report = st.session_state.report
+    previous = st.session_state.get("followup_ctx")
+    names = qv_followup.item_names()
+    ctx = _followup_context()
+    plan = qv_query.plan_question(question, previous, names, intent.followup_metrics if intent else None)
+    llm_period = (_parse_date(intent.period_start), _parse_date(intent.period_end)) if intent else None
+    report_ref = ({"period": report["period"], "compare": report.get("compare"), "basis": report.get("basis", "previous"),
+                   "mode": report.get("mode")} if report else None)
+    ref = qv_query.resolve_period(question, today(), parse_period_text, report_ref, previous,
+                                  None if report else ctx.period, llm_period)
+    cache = st.session_state.setdefault("qv_cache", {})
+    look, defs, fact_plan = None, [], plan
+    with st.spinner("필요한 수치·지표 기준 확인 중…"):
+        if plan.wants_definition:
+            defs, _ = qv_query.definitions(plan.concepts, question)  # 관련 기준 행만 (문서 전체 아님)
+        if plan.wants_numbers:
+            look = qv_query.lookup(ref, ctx, cache, data_range(), today())
+        elif plan.wants_definition and any(c in qv_query.SUPPORTED for c in plan.concepts):
+            # 정의 질문의 계산 예시: 기간을 직접 말했으면 그 기간을 조회, 아니면 이미 있는 리포트 기준값만 사용 (재계산 안 함)
+            example = next(m for m in qv_query.EXAMPLE_PRIORITY + plan.concepts if m in plan.concepts and m in qv_query.SUPPORTED)
+            fact_plan = qv_query.QuestionPlan(["metric_lookup"], [example])
+            look = qv_query.lookup(ref, ctx, cache, data_range(), today(), allow_compute=not ref.default)
+    if plan.wants_numbers:  # 생략형 후속 질문('그럼 지난주는?', '그 기간의 결제 사용자 수도')용 조회 문맥
+        st.session_state.followup_ctx = {"kind": ref.kind, "period": ref.period, "label": ref.label, "basis": ref.basis,
+                                         "bucket": ref.bucket, "metrics": plan.metrics, "items": plan.items,
+                                         "types": plan.types}
+    trace.setup(run_demo.OUT)
+    trace.log(f"[후속 질문] 유형={plan.types}, 지표={plan.metrics or plan.concepts}, 기간={ref.kind} {ref.period}, "
+              f"조회={look.status if look else '없음'}{' (기준값 재사용)' if look and look.reused else ''}")
+    if plan.direct and look and look.status != "error":
+        return show_answer(qv_query.direct_answer(plan, look, names))  # 단순 사실형 — 확인 값으로 바로 답변
     analysis = report["analysis"] if report else base_analysis()
     system = FOLLOWUP_SYSTEM.format(
         report=report["text"] if report else "(아직 생성된 리포트 없음 — [분석 결과]만 근거로 답변)",
         analysis=json.dumps(analysis, ensure_ascii=False, separators=(",", ":"), default=str),
+        lookup=qv_query.evidence(fact_plan, look, names) if look else "(이번 질문에 필요한 추가 조회 없음)",
+        definitions="\n".join(defs) or "(해당 없음)",
         security_rule=ANSWER_RULE, **_period_vars())
-    return checked_answer(system, validate=validate_followup)
+    return checked_answer(system, validate=lambda answer: validate_followup(answer, plan, look, ref, defs, names))
 
 
-# 상대 표현('이번 주', '지난달' 등)은 대화 중인 리포트 기간을 가리키는 것으로 본다. 명시한 다른 기간만 새로 계산
-_EXPLICIT_PERIOD = ("날짜 지정", "주차", "한 달", "분기")
-
-
-def validate_followup(answer: str) -> str:
+def validate_followup(answer: str, plan=None, look=None, ref=None, defs=(), names=None) -> str:
     """후속 답변의 서비스 실적 수치를 원본 CSV 독립 재계산 값과 대조 (src/validation/followup.py).
+    - 답변 전에 조회한 기준값이 있으면 그 값으로 검증 (같은 질문에서 원본을 다시 읽지 않음)
+    - 수치를 물었고 확인된 값이 있는데 LLM 이 '확인할 수 없다'고 답하면 확인 값으로 만든 사실형 답변으로 바꾼다
+    - 정의 질문에 기준이 있는데 거절하면 기준 줄로 답한다
     수치가 없거나 정의·설명형 답변이면 그대로 둔다. 세션별 캐시(st.session_state.qv_cache)는 공개용 기준값만 담는다."""
     question = st.session_state.messages[-1]["content"]
-    report = st.session_state.report
-    if report:
-        ctx = qv_followup.FollowupContext(report.get("id", "report"), report["period"], report.get("basis", "previous"),
-                                          report.get("target"), report.get("qv_snapshot"))
-    else:
-        ctx = qv_followup.FollowupContext("base", latest_full_week())
-    parsed = parse_period_text(question)
-    q_period = parsed[:2] if parsed and any(k in parsed[2] for k in _EXPLICIT_PERIOD) else None
-    q_basis = parse_compare_basis(question)
-    result = qv_followup.verify_answer(answer, question, ctx, st.session_state.setdefault("qv_cache", {}),
-                                       question_period=q_period, question_basis=q_basis)
+    trace.setup(run_demo.OUT)
+    if plan is not None and qv_query.refuses(answer):
+        if plan.wants_numbers and look and look.snapshot:
+            trace.log("[후속 정량 검증] 확인 가능한 수치를 '확인 불가'로 답함 → 확인 값으로 답변 교체")
+            return qv_query.direct_answer(plan, look, names, list(defs))
+        if plan.wants_definition and defs:
+            trace.log("[후속 질문] 지표 기준이 있는데 '확인 불가'로 답함 → 기준으로 답변 교체")
+            return "**지표 기준**\n" + "\n".join(defs)
+    snapshot = look.verify_snapshot if look and look.snapshot else None
+    q_period = look.period if snapshot else None  # 사전 조회가 없던 질문(제안·요약 등)은 기존처럼 리포트 기간으로 검증
+    q_basis = (ref.basis if ref is not None else None) or parse_compare_basis(question)
+    result = qv_followup.verify_answer(answer, question, _followup_context(), st.session_state.setdefault("qv_cache", {}),
+                                       question_period=q_period, question_basis=q_basis, snapshot=snapshot,
+                                       names=names)
     if result.status != "skipped":
-        trace.setup(run_demo.OUT)
         trace.log(f"[후속 정량 검증] {result.log_line()}")
     return result.text
+
+
+def show_answer(text: str) -> dict:
+    """코드가 만든 답변도 화면에 내기 전에 같은 보안 검사를 한다."""
+    if leak := leaks_internal(text):
+        return handle_restricted(f"답변 검사 — 내부 식별자 '{leak}' 포함")
+    st.markdown(text)
+    return {"role": "assistant", "content": text}
 
 
 def handle_chat() -> dict:
@@ -372,8 +454,7 @@ def checked_answer(system: str, validate=None) -> dict:
     if validate:
         with st.spinner("답변 수치 확인 중…"):
             text = validate(text)
-    st.markdown(text)
-    return {"role": "assistant", "content": text}
+    return show_answer(text)  # 교정·교체된 답변도 최종 출력 직전에 같은 보안 검사
 
 
 def handle_restricted(reason: str) -> dict:
@@ -437,13 +518,19 @@ if prompt := st.chat_input("메시지를 입력하세요"):
         try:
             # 보안 질문 차단 1) 코드 키워드 검사 — LLM 을 부르기 전에 막는다 (pipeline/security.py)
             topic = restricted_topic(prompt)
-            intent = None if topic else classify(st.session_state.messages, st.session_state.report is not None)
-            if topic or intent.intent == "restricted":  # 2) LLM 분류로 잡힌 돌려 묻기
+            personal = not topic and personal_data_request(prompt)  # 개별 사용자 정보 — 조회·LLM 호출 없이 거절
+            intent = None if topic or personal else classify(st.session_state.messages, st.session_state.report is not None)
+            if personal:
+                trace.setup(run_demo.OUT)
+                trace.log("[보안] 개별 사용자 정보 요청 차단")
+                st.markdown(PRIVACY_REFUSAL)
+                reply = {"role": "assistant", "content": PRIVACY_REFUSAL, "kind": "blocked"}
+            elif topic or intent.intent == "restricted":  # 2) LLM 분류로 잡힌 돌려 묻기
                 reply = handle_restricted(topic or "의도 분류(restricted)")
             elif intent.intent == "report":
                 reply = handle_report(intent)
             elif intent.intent == "followup":
-                reply = handle_followup()
+                reply = handle_followup(intent)
             else:
                 reply = handle_chat()
         except Exception as e:  # noqa: BLE001 — 화면에 오류 안내를 보여주고 대화는 계속
