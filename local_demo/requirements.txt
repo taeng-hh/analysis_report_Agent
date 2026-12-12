@@ -1,3 +1,4 @@
+ -r ../requirements.txt
 # 로컬 데모 전용 추가 패키지 (팀 공통 패키지는 프로젝트 루트 requirements.txt)
 langchain-google-genai>=4.0   # Gemini (run_demo.py, chat_app.py)
 streamlit>=1.40               # 웹 채팅 화면 (chat_app.py)
