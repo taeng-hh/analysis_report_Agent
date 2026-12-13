@@ -5,6 +5,9 @@
 Python으로 지표를 계산하고, Gemini로 결과를 해석해 초안을 작성합니다. LangGraph는 수집부터 검증까지의 흐름을 관리합니다.
 (LLM 모델은 변경할 수 있음, 현재는 임의로 Gemini로 정해둠)
 
+## 배포 링크
+[포켓트윈 서비스 운영 제안 챗봇 실행하기] : https://analysisreportagent-by-lazy-ensapia.streamlit.app/
+
 ## 주요 기능
 
 - **운영 지표 분석** — 매출, 결제 사용자 수, 결제 사용자당 평균 매출(ARPPU), 아이템 착용 현황 등을 계산합니다.
